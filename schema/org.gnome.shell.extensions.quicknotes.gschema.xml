@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.quicknotes"
+          path="/org/gnome/shell/extensions/quicknotes/">
+
+    <key name="enable-tabs" type="b">
+      <default>false</default>
+      <summary>Enable Tabs Interface</summary>
+      <description>Show a tab bar with multiple configurable tabs.</description>
+    </key>
+
+    <key name="tab-definitions" type="s">
+      <default>'[{"id":"1","title":"Notes","color":"#808080","type":"text"},{"id":"2","title":"Tasks","color":"#3584e4","type":"tasks"}]'</default>
+      <summary>Tab Definitions</summary>
+      <description>JSON array of tab configurations.</description>
+    </key>
+
+    <key name="data-version" type="i">
+      <default>0</default>
+      <summary>Data Version</summary>
+      <description>Incremented on import to trigger extension data reload.</description>
+    </key>
+
+  </schema>
+</schemalist>

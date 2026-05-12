@@ -1,93 +1,154 @@
-# quicknotes
+# QuickNotes
 
+A fast, lightweight notes and tasks extension for GNOME Shell.
 
+![GNOME Shell](https://img.shields.io/badge/GNOME_Shell-45%20%7C%2046%20%7C%2047%20%7C%2048%20%7C%2049%20%7C%2050-blue?logo=gnome&logoColor=white)
+![License](https://img.shields.io/badge/License-GPL--2.0--or--later-green)
 
-## Getting started
+## Features
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- 📝 **Multi-line text notes** with live Markdown formatting
+- ✅ **Task lists** with quick add (Enter), delete (Backspace on empty), and hover-to-reveal trash
+- 🏷️ **Configurable tabs** — name, type (notes/tasks), and accent color per tab
+- 🎨 **Theme-aware** — text and selection colors adapt to your GNOME Shell theme
+- 💾 **Persistent storage** — debounced async saves; synchronous save on shutdown guarantees no data loss
+- ↕️ **Tab reordering** from the preferences window
+- 📦 **Import / Export** — full backup and restore of notes, tasks, and settings
+- ⚙️ **Quick access** to preferences via a gear icon in the panel menu
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+### Markdown Support
 
-## Add your files
+Text notes render formatting live as you type:
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+| Syntax | Result |
+|---|---|
+| `# Heading` | **Large bold heading** (h1–h3) |
+| `**bold**` | **bold** |
+| `*italic*` | *italic* |
+| `` `code` `` | `monospace` |
+| `~~strike~~` | ~~strikethrough~~ |
 
-```
-cd existing_repo
-git remote add origin https://gitlab.gnome.org/josechu/quicknotes.git
-git branch -M main
-git push -uf origin main
-```
+## Screenshots
 
-## Integrate with your tools
-
-* [Set up project integrations](https://gitlab.gnome.org/josechu/quicknotes/-/settings/integrations)
-
-## Collaborate with your team
-
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
-
-## Test and Deploy
-
-Use the built-in continuous integration in GitLab.
-
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
-
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+![Panel menu](screenshot.png)
+<!-- ![Preferences](screenshots/prefs.png) -->
 
 ## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### From extensions.gnome.org (recommended)
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+1. Visit [QuickNotes on extensions.gnome.org](https://extensions.gnome.org/)
+2. Toggle the switch to install
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+### Manual installation
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+# Clone the repository
+git clone https://gitlab.gnome.org/josechu/quicknotes.git
+cd quicknotes
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+# Install to local extensions directory
+mkdir -p ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
+cp -r extension.js prefs.js metadata.json schemas/ \
+    ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com/
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+# Compile GSettings schemas
+cd ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
+glib-compile-schemas schemas/
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+# Log out and back in (required on Wayland), then enable:
+gnome-extensions enable quicknotes@cloudchitect.com
+```
+
+## File Structure
+
+```
+quicknotes@cloudchitect.com/
+├── metadata.json          # Extension metadata (name, uuid, shell versions)
+├── extension.js           # Main extension logic (panel menu, views, storage)
+├── prefs.js               # Preferences window (tabs config, import/export)
+└── schemas/
+    └── org.gnome.shell.extensions.quicknotes.gschema.xml
+```
+
+## Data Storage
+
+| What | Where |
+|------|-------|
+| **Notes & tasks content** | `~/.local/share/quicknotes/data.json` |
+| **Tab configuration** | GSettings: `org.gnome.shell.extensions.quicknotes` |
+
+The data file uses a simple JSON format:
+
+```json
+{
+  "activeTabId": "1",
+  "content": {
+    "1": { "text": "Your notes here..." },
+    "2": { "tasks": ["Task one", "Task two"] }
+  }
+}
+```
+
+Tab structure (title, type, color) is stored separately in GSettings under the `tab-definitions` key, keeping content portable and configuration resettable.
+
+## Configuration
+
+Open preferences via the ⚙️ gear icon in the panel menu, or:
+
+```bash
+gnome-extensions prefs quicknotes@cloudchitect.com
+```
+
+### Options
+
+- **Enable Tabs** — toggle the multi-tab interface (disabled by default)
+- **Tab Configuration** (when tabs enabled):
+  - Title, type (Notes / Tasks), accent color per tab
+  - Reorder tabs with up/down arrows
+  - Add or delete tabs
+- **Import / Export** — full backup to a JSON file, or restore from one
+
+## Keyboard Shortcuts
+
+| Context | Key | Action |
+|---------|-----|--------|
+| Text notes | `Enter` | New line |
+| Task list | `Enter` | Create new task below |
+| Task list | `Backspace` (empty task) | Delete task, focus previous |
+
+## Building a Release ZIP
+
+To create a ZIP suitable for uploading to [extensions.gnome.org](https://extensions.gnome.org/upload/):
+
+```bash
+cd ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
+
+# Make sure schemas are compiled
+glib-compile-schemas schemas/
+
+# Create the ZIP (include only required files)
+zip -r quicknotes@cloudchitect.com.zip \
+    metadata.json extension.js prefs.js \
+    schemas/org.gnome.shell.extensions.quicknotes.gschema.xml \
+    schemas/gschemas.compiled
+```
+
+> **Note:** Do not include `.git/`, `README.md`, `screenshots/`, or other non-essential files in the ZIP.
+
+## Requirements
+
+- GNOME Shell 45, 46, 47, 48, 49, or 50
+- No additional dependencies
 
 ## License
-For open source projects, say how it is licensed.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+This extension is distributed under the terms of the [GNU General Public License v2.0 or later](https://www.gnu.org/licenses/gpl-2.0.html).
+
+## Contributing
+
+Contributions are welcome! Please open an issue or merge request on [GitLab](https://gitlab.gnome.org/josechu/quicknotes).
+
+## Author
+
+Jose — [cloudchitect.com](https://cloudchitect.com)
