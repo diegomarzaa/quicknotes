@@ -1,0 +1,36 @@
+stages:
+  - build
+
+package_extension:
+  stage: build
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache zip
+  script:
+    # 1. Extract the UUID from metadata.json to name the zip file
+    - EXTENSION_UUID=$(grep -m 1 -oP '(?<="uuid": ")[^"]*' metadata.json)
+    
+    # 2. Create a clean staging area
+    - mkdir build
+    
+    # 3. Copy only the files required for the extension to run
+    - cp extension.js metadata.json prefs.js COPYING build/
+    
+    # 4. Copy the schemas folder (excluding the .gitkeep)
+    - mkdir build/schemas
+    - cp schemas/*.xml build/schemas/
+    
+    # 5. Move into the build folder and create the package
+    - cd build
+    - zip -r "../${EXTENSION_UUID}.shell-extension.zip" .
+    
+  artifacts:
+    paths:
+      # This makes the zip available for download in GitLab
+      - "*.shell-extension.zip"
+    expire_in: 1 week
+  rules:
+    # Runs automatically whenever you merge into the main branch
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: always
+    - when: never

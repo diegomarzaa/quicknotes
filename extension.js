@@ -19,7 +19,21 @@ export default class QuickNotesExtension extends Extension {
         this._signals = [];
         this._saveTimeout = null;
         this._focusTarget = null;
-        this._updatingMarkdown = false;
+        this._isMutating = false;
+
+        // Undo / redo stacks keyed by tab ID
+        this._undoStacks = {};
+        this._redoStacks = {};
+        this._undoTimer = null;
+
+        // Pre-compile markdown regexes once
+        this._mdRules = [
+            { re: /^(#{1,3})\s+(.+)$/gm,                       type: 'heading' },
+            { re: /\*\*(.+?)\*\*/g,                             type: 'bold' },
+            { re: /(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g,       type: 'italic' },
+            { re: /`([^`]+)`/g,                                 type: 'code' },
+            { re: /~~(.+?)~~/g,                                 type: 'strike' },
+        ];
 
         this._setupStorage();
         this._loadData();
@@ -34,6 +48,10 @@ export default class QuickNotesExtension extends Extension {
             GLib.source_remove(this._saveTimeout);
             this._saveTimeout = null;
         }
+        if (this._undoTimer) {
+            GLib.source_remove(this._undoTimer);
+            this._undoTimer = null;
+        }
 
         for (const { obj, id } of this._signals) {
             try { obj.disconnect(id); } catch (_) {}
@@ -45,8 +63,12 @@ export default class QuickNotesExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         this._focusTarget = null;
+        this._notesTextActor = null;
         this._settings = null;
         this._data = null;
+        this._undoStacks = null;
+        this._redoStacks = null;
+        this._mdRules = null;
     }
 
     // ==========================================
@@ -226,92 +248,276 @@ export default class QuickNotesExtension extends Extension {
     }
 
     // ==========================================
-    //  CLIPBOARD (Ctrl+C / V / X / A)
+    //  CLIPBOARD & UNDO (Ctrl+C/V/X/A/Z)
     // ==========================================
 
     /**
-     * Resolve the focused actor to its underlying Clutter.Text.
-     * Works for both raw Clutter.Text (notes) and St.Entry (tasks).
+     * Resolve the focused actor → underlying Clutter.Text.
+     * Uses direct reference comparison (robust across GNOME versions)
+     * instead of instanceof which can be unreliable for Clutter types.
      */
     _getFocusedClutterText() {
         const focused = global.stage.get_key_focus();
         if (!focused) return null;
-        if (focused instanceof Clutter.Text) return focused;
-        if (focused instanceof St.Entry) return focused.clutter_text;
+
+        // Notes tab: direct reference to our stored Clutter.Text
+        if (this._notesTextActor && focused === this._notesTextActor)
+            return focused;
+
+        // Tasks tab: St.Entry has a .clutter_text accessor
+        if (focused.clutter_text) return focused.clutter_text;
+
+        // Fallback: duck-type check for any Clutter.Text
+        if (typeof focused.get_selection === 'function'
+            && typeof focused.delete_selection === 'function'
+            && typeof focused.set_cursor_position === 'function')
+            return focused;
+
         return null;
+    }
+
+    /** Normalise cursor position: -1 means "end of text". */
+    _cursorPos(ct) {
+        const pos = ct.get_cursor_position();
+        return pos < 0 ? (ct.get_text() || '').length : pos;
     }
 
     _handleClipboard(event) {
         const state = event.get_state();
-        if (!(state & Clutter.ModifierType.CONTROL_MASK))
-            return Clutter.EVENT_PROPAGATE;
+        const ctrl = state & Clutter.ModifierType.CONTROL_MASK;
+        if (!ctrl) return Clutter.EVENT_PROPAGATE;
 
         const ct = this._getFocusedClutterText();
         if (!ct) return Clutter.EVENT_PROPAGATE;
 
         const sym = event.get_key_symbol();
-        const clipboard = St.Clipboard.get_default();
+        const shift = state & Clutter.ModifierType.SHIFT_MASK;
 
         switch (sym) {
             case Clutter.KEY_c:
             case Clutter.KEY_C:
-                return this._clipCopy(ct, clipboard);
+                return this._clipCopy(ct);
 
             case Clutter.KEY_x:
             case Clutter.KEY_X:
-                return this._clipCut(ct, clipboard);
+                return this._clipCut(ct);
 
             case Clutter.KEY_v:
             case Clutter.KEY_V:
-                return this._clipPaste(ct, clipboard);
+                return this._clipPaste(ct);
 
             case Clutter.KEY_a:
             case Clutter.KEY_A:
                 return this._clipSelectAll(ct);
+
+            case Clutter.KEY_z:
+            case Clutter.KEY_Z:
+                return shift ? this._redo() : this._undo();
 
             default:
                 return Clutter.EVENT_PROPAGATE;
         }
     }
 
-    _clipCopy(ct, clipboard) {
+    _clipCopy(ct) {
         const sel = ct.get_selection();
-        if (sel) clipboard.set_text(St.ClipboardType.CLIPBOARD, sel);
+        if (sel)
+            St.Clipboard.get_default().set_text(
+                St.ClipboardType.CLIPBOARD, sel);
         return Clutter.EVENT_STOP;
     }
 
-    _clipCut(ct, clipboard) {
+    _clipCut(ct) {
         const sel = ct.get_selection();
         if (sel) {
-            clipboard.set_text(St.ClipboardType.CLIPBOARD, sel);
+            this._pushUndo();
+            St.Clipboard.get_default().set_text(
+                St.ClipboardType.CLIPBOARD, sel);
+            this._isMutating = true;
             ct.delete_selection();
+            this._isMutating = false;
+            this._syncAfterMutation();
         }
         return Clutter.EVENT_STOP;
     }
 
-    _clipPaste(ct, clipboard) {
-        clipboard.get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
-            if (!text) return;
+    _clipPaste(ct) {
+        St.Clipboard.get_default().get_text(
+            St.ClipboardType.CLIPBOARD, (_cb, text) => {
+                // Guard: actor may have been destroyed while async
+                if (!text || !ct.get_parent()) return;
 
-            // Remove selection first (if any)
-            ct.delete_selection();
+                this._pushUndo();
+                this._isMutating = true;
 
-            // Build new text with paste inserted at cursor
-            const current = ct.get_text() || '';
-            let pos = ct.get_cursor_position();
-            if (pos < 0) pos = current.length;
+                ct.delete_selection();
+                const current = ct.get_text() || '';
+                const pos = this._cursorPos(ct);
+                const updated =
+                    current.slice(0, pos) + text + current.slice(pos);
+                ct.set_text(updated);
+                ct.set_cursor_position(pos + text.length);
 
-            const updated = current.slice(0, pos) + text + current.slice(pos);
-            ct.set_text(updated);
-            ct.set_cursor_position(pos + text.length);
-        });
+                this._isMutating = false;
+                this._syncAfterMutation();
+            });
         return Clutter.EVENT_STOP;
     }
 
     _clipSelectAll(ct) {
-        const len = (ct.get_text() || '').length;
-        ct.set_selection(0, len);
+        ct.set_selection(0, (ct.get_text() || '').length);
         return Clutter.EVENT_STOP;
+    }
+
+    // ==========================================
+    //  UNDO / REDO
+    // ==========================================
+
+    /** Return the active tab definition. */
+    _activeTab() {
+        const tabs = this._getTabDefs();
+        return tabs.find(t => t.id === this._data.activeTabId) || tabs[0];
+    }
+
+    /** Capture current state and push onto the undo stack. */
+    _pushUndo() {
+        const tab = this._activeTab();
+        const id = tab.id;
+        const content = this._getContent(id, tab.type);
+
+        if (!this._undoStacks[id]) this._undoStacks[id] = [];
+        const stack = this._undoStacks[id];
+
+        let snapshot;
+        if (tab.type === 'tasks') {
+            snapshot = { type: 'tasks', tasks: content.tasks.map(t => t) };
+        } else {
+            const ct = this._getFocusedClutterText();
+            const cursor = ct ? this._cursorPos(ct) : 0;
+            snapshot = { type: 'text', text: content.text, cursor };
+        }
+
+        // Avoid duplicate consecutive snapshots
+        if (stack.length) {
+            const prev = stack[stack.length - 1];
+            if (prev.type === 'text' && snapshot.type === 'text'
+                && prev.text === snapshot.text) return;
+            if (prev.type === 'tasks' && snapshot.type === 'tasks'
+                && JSON.stringify(prev.tasks) ===
+                   JSON.stringify(snapshot.tasks)) return;
+        }
+
+        stack.push(snapshot);
+        if (stack.length > 50) stack.shift();
+
+        // Any new change clears the redo stack
+        if (!this._redoStacks[id]) this._redoStacks[id] = [];
+        this._redoStacks[id].length = 0;
+    }
+
+    /** Schedule an undo snapshot after a brief typing pause (300 ms). */
+    _scheduleUndoCapture() {
+        if (this._undoTimer) GLib.source_remove(this._undoTimer);
+        this._undoTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            this._undoTimer = null;
+            this._pushUndo();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _undo() {
+        const tab = this._activeTab();
+        const id = tab.id;
+        const stack = this._undoStacks[id];
+        if (!stack || !stack.length) return Clutter.EVENT_STOP;
+
+        // Save current state to redo before restoring
+        const content = this._getContent(id, tab.type);
+        if (!this._redoStacks[id]) this._redoStacks[id] = [];
+
+        if (tab.type === 'tasks') {
+            this._redoStacks[id].push({
+                type: 'tasks', tasks: content.tasks.map(t => t),
+            });
+        } else {
+            const ct = this._getFocusedClutterText();
+            this._redoStacks[id].push({
+                type: 'text', text: content.text,
+                cursor: ct ? this._cursorPos(ct) : 0,
+            });
+        }
+
+        this._restoreSnapshot(tab, content, stack.pop());
+        return Clutter.EVENT_STOP;
+    }
+
+    _redo() {
+        const tab = this._activeTab();
+        const id = tab.id;
+        const rStack = this._redoStacks[id];
+        if (!rStack || !rStack.length) return Clutter.EVENT_STOP;
+
+        // Save current state to undo before restoring
+        const content = this._getContent(id, tab.type);
+        if (!this._undoStacks[id]) this._undoStacks[id] = [];
+
+        if (tab.type === 'tasks') {
+            this._undoStacks[id].push({
+                type: 'tasks', tasks: content.tasks.map(t => t),
+            });
+        } else {
+            const ct = this._getFocusedClutterText();
+            this._undoStacks[id].push({
+                type: 'text', text: content.text,
+                cursor: ct ? this._cursorPos(ct) : 0,
+            });
+        }
+
+        this._restoreSnapshot(tab, content, rStack.pop());
+        return Clutter.EVENT_STOP;
+    }
+
+    _restoreSnapshot(tab, content, snapshot) {
+        this._isMutating = true;
+
+        if (snapshot.type === 'tasks') {
+            content.tasks = snapshot.tasks;
+            this._queueSave();
+            this._isMutating = false;
+            // Re-render task list to reflect restored state
+            this._contentArea.destroy_all_children();
+            this._buildTasksView(tab);
+        } else {
+            content.text = snapshot.text;
+            this._queueSave();
+            const ct = this._getFocusedClutterText();
+            if (ct) {
+                ct.set_text(snapshot.text);
+                ct.set_cursor_position(
+                    Math.min(snapshot.cursor, snapshot.text.length));
+            }
+            this._isMutating = false;
+            if (ct) this._applyMarkdown(ct);
+        }
+    }
+
+    /**
+     * After a guarded mutation (paste/cut), sync the in-memory content,
+     * queue a save, and re-apply markdown if we're in a text tab.
+     */
+    _syncAfterMutation() {
+        const tab = this._activeTab();
+        const content = this._getContent(tab.id, tab.type);
+
+        if (tab.type === 'text') {
+            const ct = this._getFocusedClutterText();
+            if (ct) {
+                content.text = ct.get_text() || '';
+                this._applyMarkdown(ct);
+            }
+        }
+        // Tasks sync themselves via their own text-changed handlers
+        this._queueSave();
     }
 
     // ==========================================
@@ -320,6 +526,7 @@ export default class QuickNotesExtension extends Extension {
 
     _renderUI() {
         this._focusTarget = null;
+        this._notesTextActor = null;
         this._tabBar.destroy_all_children();
         this._contentArea.destroy_all_children();
 
@@ -357,6 +564,10 @@ export default class QuickNotesExtension extends Extension {
             this._buildTasksView(active);
         else
             this._buildTextView(active);
+
+        // Always schedule focus after rendering so tab switches
+        // and menu opens both result in a visible, active cursor.
+        this._scheduleFocus();
     }
 
     _scheduleFocus() {
@@ -387,23 +598,43 @@ export default class QuickNotesExtension extends Extension {
             x_expand: true,
         });
 
+        // Apply proper theme-derived colors once the actor is mapped,
+        // and also after a short delay as a reliability fallback.
         textActor.connect('notify::mapped', () => {
             if (textActor.mapped)
                 this._applyThemeColors(textActor, this._contentArea);
         });
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            if (textActor.mapped)
+                this._applyThemeColors(textActor, this._contentArea);
+            return GLib.SOURCE_REMOVE;
+        });
 
         textActor.connect('text-changed', () => {
-            if (this._updatingMarkdown) return;
+            if (this._isMutating) return;
             content.text = textActor.get_text();
             this._queueSave();
-            this._updatingMarkdown = true;
+            this._isMutating = true;
             this._applyMarkdown(textActor);
-            this._updatingMarkdown = false;
+            this._isMutating = false;
+            this._scheduleUndoCapture();
+        });
+
+        // Handle Ctrl+shortcuts directly on the Clutter.Text.
+        // In GNOME 48+, raw Clutter actors may not participate in the
+        // captured-event phase on ancestor St widgets, so the _mainBox
+        // handler never fires for Notes.  This direct handler fixes that.
+        textActor.connect('key-press-event', (_actor, event) => {
+            const state = event.get_state();
+            if (state & Clutter.ModifierType.CONTROL_MASK)
+                return this._handleClipboard(event);
+            return Clutter.EVENT_PROPAGATE;
         });
 
         if (content.text) this._applyMarkdown(textActor);
 
         this._focusTarget = textActor;
+        this._notesTextActor = textActor;
 
         box.add_child(textActor);
         scroll.add_child(box);
@@ -424,55 +655,59 @@ export default class QuickNotesExtension extends Extension {
 
             const attrs = new Pango.AttrList();
             const bm = this._buildByteMap(text);
+            const scales = [1.4, 1.2, 1.1];
 
-            // # Headers (h1–h3)
-            for (const m of text.matchAll(/^(#{1,3})\s+(.+)$/gm)) {
-                const bStart = bm[m.index];
-                const bEnd = bm[m.index + m[0].length];
-                const level = m[1].length;
-                const scales = [1.4, 1.2, 1.1];
+            for (const rule of this._mdRules) {
+                // Reset lastIndex for global regexes
+                rule.re.lastIndex = 0;
 
-                const bold = Pango.attr_weight_new(Pango.Weight.BOLD);
-                bold.start_index = bStart;
-                bold.end_index = bEnd;
-                attrs.insert(bold);
+                for (const m of text.matchAll(rule.re)) {
+                    const bStart = bm[m.index];
+                    const bEnd = bm[m.index + m[0].length];
 
-                const scale = Pango.attr_scale_new(scales[level - 1]);
-                scale.start_index = bStart;
-                scale.end_index = bEnd;
-                attrs.insert(scale);
-            }
-
-            // **bold**
-            for (const m of text.matchAll(/\*\*(.+?)\*\*/g)) {
-                const bold = Pango.attr_weight_new(Pango.Weight.BOLD);
-                bold.start_index = bm[m.index];
-                bold.end_index = bm[m.index + m[0].length];
-                attrs.insert(bold);
-            }
-
-            // *italic* (not inside **)
-            for (const m of text.matchAll(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g)) {
-                const italic = Pango.attr_style_new(Pango.Style.ITALIC);
-                italic.start_index = bm[m.index];
-                italic.end_index = bm[m.index + m[0].length];
-                attrs.insert(italic);
-            }
-
-            // `code`
-            for (const m of text.matchAll(/`([^`]+)`/g)) {
-                const mono = Pango.attr_family_new('monospace');
-                mono.start_index = bm[m.index];
-                mono.end_index = bm[m.index + m[0].length];
-                attrs.insert(mono);
-            }
-
-            // ~~strikethrough~~
-            for (const m of text.matchAll(/~~(.+?)~~/g)) {
-                const strike = Pango.attr_strikethrough_new(true);
-                strike.start_index = bm[m.index];
-                strike.end_index = bm[m.index + m[0].length];
-                attrs.insert(strike);
+                    switch (rule.type) {
+                        case 'heading': {
+                            const bold = Pango.attr_weight_new(Pango.Weight.BOLD);
+                            bold.start_index = bStart;
+                            bold.end_index = bEnd;
+                            attrs.insert(bold);
+                            const scale = Pango.attr_scale_new(
+                                scales[m[1].length - 1]);
+                            scale.start_index = bStart;
+                            scale.end_index = bEnd;
+                            attrs.insert(scale);
+                            break;
+                        }
+                        case 'bold': {
+                            const a = Pango.attr_weight_new(Pango.Weight.BOLD);
+                            a.start_index = bStart;
+                            a.end_index = bEnd;
+                            attrs.insert(a);
+                            break;
+                        }
+                        case 'italic': {
+                            const a = Pango.attr_style_new(Pango.Style.ITALIC);
+                            a.start_index = bStart;
+                            a.end_index = bEnd;
+                            attrs.insert(a);
+                            break;
+                        }
+                        case 'code': {
+                            const a = Pango.attr_family_new('monospace');
+                            a.start_index = bStart;
+                            a.end_index = bEnd;
+                            attrs.insert(a);
+                            break;
+                        }
+                        case 'strike': {
+                            const a = Pango.attr_strikethrough_new(true);
+                            a.start_index = bStart;
+                            a.end_index = bEnd;
+                            attrs.insert(a);
+                            break;
+                        }
+                    }
+                }
             }
 
             textActor.set_attributes(attrs);
@@ -514,10 +749,10 @@ export default class QuickNotesExtension extends Extension {
             textActor.set_color(fg);
             textActor.set_cursor_color(fg);
 
-            const sel = node.get_foreground_color();
+            const sel = fg.copy ? fg.copy() : node.get_foreground_color();
             sel.alpha = 76;
             textActor.set_selection_color(sel);
-            textActor.set_selected_text_color(node.get_foreground_color());
+            textActor.set_selected_text_color(fg);
         } catch (e) {
             console.log(`QuickNotes: Theme colors unavailable — ${e}`);
         }
@@ -528,6 +763,7 @@ export default class QuickNotesExtension extends Extension {
     // ==========================================
 
     _buildTasksView(tab) {
+        this._notesTextActor = null;
         const content = this._getContent(tab.id, 'tasks');
 
         const scroll = new St.ScrollView({
@@ -537,6 +773,7 @@ export default class QuickNotesExtension extends Extension {
 
         const renderTasks = (focusIdx = -1) => {
             list.destroy_all_children();
+            let firstEntry = null;
 
             content.tasks.forEach((task, i) => {
                 const row = new St.BoxLayout({ style: 'padding: 4px 0;', reactive: true });
@@ -551,12 +788,17 @@ export default class QuickNotesExtension extends Extension {
                     style: 'background: transparent; border: none; padding: 0;',
                 });
 
+                if (!firstEntry) firstEntry = entry;
+
                 entry.clutter_text.connect('text-changed', () => {
+                    if (this._isMutating) return;
                     content.tasks[i] = entry.get_text();
                     this._queueSave();
+                    this._scheduleUndoCapture();
                 });
 
                 entry.clutter_text.connect('activate', () => {
+                    this._pushUndo();
                     content.tasks.splice(i + 1, 0, '');
                     this._queueSave();
                     renderTasks(i + 1);
@@ -566,6 +808,7 @@ export default class QuickNotesExtension extends Extension {
                     if (event.get_key_symbol() === Clutter.KEY_BackSpace
                         && entry.get_text() === ''
                         && content.tasks.length > 1) {
+                        this._pushUndo();
                         content.tasks.splice(i, 1);
                         this._queueSave();
                         renderTasks(Math.max(0, i - 1));
@@ -579,6 +822,7 @@ export default class QuickNotesExtension extends Extension {
                     opacity: 0,
                 });
                 trash.connect('clicked', () => {
+                    this._pushUndo();
                     content.tasks.splice(i, 1);
                     this._queueSave();
                     renderTasks();
@@ -599,11 +843,15 @@ export default class QuickNotesExtension extends Extension {
                 }
             });
 
+            // Set focus target to first entry for auto-focus on popup open
+            this._focusTarget = firstEntry;
+
             const addBtn = new St.Button({
                 label: '+ Add Task',
                 style: 'color: #888; font-size: 0.9em; padding-top: 8px;',
             });
             addBtn.connect('clicked', () => {
+                this._pushUndo();
                 content.tasks.push('');
                 this._queueSave();
                 renderTasks(content.tasks.length - 1);
