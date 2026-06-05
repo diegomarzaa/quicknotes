@@ -16,8 +16,10 @@ export default class QuickNotesExtension extends Extension {
 
     enable() {
         this._settings = this.getSettings();
-        this._signals = [];
         this._saveTimeout = null;
+        this._focusTimer = null;
+        this._themeTimer = null;
+        this._taskFocusTimer = null;
         this._focusTarget = null;
         this._isMutating = false;
 
@@ -44,6 +46,7 @@ export default class QuickNotesExtension extends Extension {
     }
 
     disable() {
+        // Remove all tracked main-loop sources
         if (this._saveTimeout) {
             GLib.source_remove(this._saveTimeout);
             this._saveTimeout = null;
@@ -52,11 +55,22 @@ export default class QuickNotesExtension extends Extension {
             GLib.source_remove(this._undoTimer);
             this._undoTimer = null;
         }
-
-        for (const { obj, id } of this._signals) {
-            try { obj.disconnect(id); } catch (_) {}
+        if (this._focusTimer) {
+            GLib.source_remove(this._focusTimer);
+            this._focusTimer = null;
         }
-        this._signals = [];
+        if (this._themeTimer) {
+            GLib.source_remove(this._themeTimer);
+            this._themeTimer = null;
+        }
+        if (this._taskFocusTimer) {
+            GLib.source_remove(this._taskFocusTimer);
+            this._taskFocusTimer = null;
+        }
+
+        // Disconnect all signals registered via connectObject
+        this._settings?.disconnectObject(this);
+        this._indicator?.menu?.disconnectObject(this);
 
         if (this._data) this._saveSync();
 
@@ -71,15 +85,7 @@ export default class QuickNotesExtension extends Extension {
         this._mdRules = null;
     }
 
-    // ==========================================
-    //  SIGNAL TRACKING
-    // ==========================================
 
-    _connect(obj, signal, handler) {
-        const id = obj.connect(signal, handler);
-        this._signals.push({ obj, id });
-        return id;
-    }
 
     // ==========================================
     //  STORAGE & DATA
@@ -113,7 +119,13 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _migrate(data) {
+        // If there's no tabs array, nothing to migrate
         if (!Array.isArray(data?.tabs)) return data;
+        // If a separate content object already exists (macOS cross-platform format),
+        // skip migration — the data is already in the correct shape
+        if (data.content && typeof data.content === 'object' && Object.keys(data.content).length > 0)
+            return data;
+        // Legacy format: content was embedded inside each tab definition
         const migrated = { activeTabId: data.activeTabId || '1', content: {} };
         for (const tab of data.tabs) {
             if (tab.type === 'text')
@@ -236,15 +248,24 @@ export default class QuickNotesExtension extends Extension {
             return this._handleClipboard(event);
         });
 
-        this._connect(this._settings, 'changed::enable-tabs', () => this._renderUI());
-        this._connect(this._settings, 'changed::tab-definitions', () => this._renderUI());
-        this._connect(this._settings, 'changed::data-version', () => {
-            this._loadData();
-            this._renderUI();
-        });
-        this._connect(this._indicator.menu, 'open-state-changed', (_m, open) => {
-            if (open) this._scheduleFocus();
-        });
+        this._settings.connectObject(
+            'changed::enable-tabs', () => this._renderUI(),
+            'changed::tab-definitions', () => this._renderUI(),
+            'changed::data-version', () => {
+                this._loadData();
+                this._renderUI();
+            },
+            this
+        );
+        this._indicator.menu.connectObject(
+            'open-state-changed', (_m, open) => {
+                if (open) {
+                    this._loadData();
+                    this._renderUI();
+                }
+            },
+            this
+        );
     }
 
     // ==========================================
@@ -571,7 +592,9 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _scheduleFocus() {
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        if (this._focusTimer) GLib.source_remove(this._focusTimer);
+        this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+            this._focusTimer = null;
             this._focusTarget?.grab_key_focus();
             return GLib.SOURCE_REMOVE;
         });
@@ -604,7 +627,9 @@ export default class QuickNotesExtension extends Extension {
             if (textActor.mapped)
                 this._applyThemeColors(textActor, this._contentArea);
         });
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        if (this._themeTimer) GLib.source_remove(this._themeTimer);
+        this._themeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            this._themeTimer = null;
             if (textActor.mapped)
                 this._applyThemeColors(textActor, this._contentArea);
             return GLib.SOURCE_REMOVE;
@@ -658,8 +683,6 @@ export default class QuickNotesExtension extends Extension {
             const scales = [1.4, 1.2, 1.1];
 
             for (const rule of this._mdRules) {
-                // Reset lastIndex for global regexes
-                rule.re.lastIndex = 0;
 
                 for (const m of text.matchAll(rule.re)) {
                     const bStart = bm[m.index];
@@ -712,7 +735,7 @@ export default class QuickNotesExtension extends Extension {
 
             textActor.set_attributes(attrs);
         } catch (e) {
-            console.log(`QuickNotes: Markdown error — ${e}`);
+            console.warn(`QuickNotes: Markdown error — ${e}`);
         }
     }
 
@@ -836,7 +859,9 @@ export default class QuickNotesExtension extends Extension {
                 list.add_child(row);
 
                 if (i === focusIdx) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+                    if (this._taskFocusTimer) GLib.source_remove(this._taskFocusTimer);
+                    this._taskFocusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+                        this._taskFocusTimer = null;
                         entry.grab_key_focus();
                         return GLib.SOURCE_REMOVE;
                     });
