@@ -777,7 +777,7 @@ export default class QuickNotesExtension extends Extension {
             textActor.set_selection_color(sel);
             textActor.set_selected_text_color(fg);
         } catch (e) {
-            console.log(`QuickNotes: Theme colors unavailable — ${e}`);
+            console.warn(`QuickNotes: Theme colors unavailable — ${e}`);
         }
     }
 
