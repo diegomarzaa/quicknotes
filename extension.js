@@ -38,9 +38,10 @@ export default class QuickNotesExtension extends Extension {
         ];
 
         this._setupStorage();
-        this._loadData();
+        this._data = { activeTabId: '1', content: {} };
         this._buildPanel();
         this._renderUI();
+        this._loadData().then(() => this._renderUI());
 
         Main.panel.addToStatusArea(this.uuid, this._indicator);
     }
@@ -100,22 +101,32 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _loadData() {
-        try {
-            if (this._saveFile.query_exists(null)) {
-                const [ok, raw] = this._saveFile.load_contents(null);
-                if (ok) {
-                    let parsed = JSON.parse(new TextDecoder().decode(raw));
-                    parsed = this._migrate(parsed);
-                    if (this._validate(parsed)) {
-                        this._data = parsed;
-                        return;
-                    }
-                }
+        return new Promise((resolve) => {
+            if (!this._saveFile.query_exists(null)) {
+                this._data = { activeTabId: '1', content: {} };
+                resolve();
+                return;
             }
-        } catch (e) {
-            console.error(`QuickNotes: Load failed — ${e}`);
-        }
-        this._data = { activeTabId: '1', content: {} };
+
+            this._saveFile.load_contents_async(null, (file, res) => {
+                try {
+                    const [ok, raw] = file.load_contents_finish(res);
+                    if (ok) {
+                        let parsed = JSON.parse(new TextDecoder().decode(raw));
+                        parsed = this._migrate(parsed);
+                        if (this._validate(parsed)) {
+                            this._data = parsed;
+                            resolve();
+                            return;
+                        }
+                    }
+                } catch (e) {
+                    console.error(`QuickNotes: Load failed — ${e}`);
+                }
+                this._data = { activeTabId: '1', content: {} };
+                resolve();
+            });
+        });
     }
 
     _migrate(data) {
@@ -251,16 +262,16 @@ export default class QuickNotesExtension extends Extension {
         this._settings.connectObject(
             'changed::enable-tabs', () => this._renderUI(),
             'changed::tab-definitions', () => this._renderUI(),
-            'changed::data-version', () => {
-                this._loadData();
+            'changed::data-version', async () => {
+                await this._loadData();
                 this._renderUI();
             },
             this
         );
         this._indicator.menu.connectObject(
-            'open-state-changed', (_m, open) => {
+            'open-state-changed', async (_m, open) => {
                 if (open) {
-                    this._loadData();
+                    await this._loadData();
                     this._renderUI();
                 }
             },
