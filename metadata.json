@@ -4,6 +4,5 @@
   "description": "A quick notes and tasks panel menu for GNOME Shell with markdown formatting. This extension uses the system clipboard for copy, cut and paste operations.",
   "settings-schema": "org.gnome.shell.extensions.quicknotes",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
-  "url": "https://gitlab.gnome.org/josechu/quicknotes",
-  "version": 2
+  "url": "https://gitlab.gnome.org/josechu/quicknotes"
 }
