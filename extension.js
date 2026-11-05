@@ -222,7 +222,8 @@ export default class QuickNotesExtension extends Extension {
         });
 
         this._mainBox = new St.BoxLayout({
-            vertical: true, style: 'width: 350px; min-height: 250px;',
+            orientation: Clutter.Orientation.VERTICAL,
+            style: 'width: 350px; min-height: 250px;',
         });
 
         this._headerBar = new St.BoxLayout({ x_expand: true, style: 'padding-bottom: 6px;' });
@@ -243,7 +244,8 @@ export default class QuickNotesExtension extends Extension {
         this._headerBar.add_child(gear);
 
         this._contentArea = new St.BoxLayout({
-            vertical: true, x_expand: true, y_expand: true,
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true, y_expand: true,
         });
 
         this._mainBox.add_child(this._headerBar);
@@ -619,7 +621,9 @@ export default class QuickNotesExtension extends Extension {
         const content = this._getContent(tab.id, 'text');
 
         const scroll = new St.ScrollView({ x_expand: true, y_expand: true });
-        const box = new St.BoxLayout({ vertical: true, x_expand: true });
+        const box = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL, x_expand: true,
+        });
 
         const textActor = new Clutter.Text({
             text: content.text || '',
@@ -803,7 +807,9 @@ export default class QuickNotesExtension extends Extension {
         const scroll = new St.ScrollView({
             x_expand: true, y_expand: true, style: 'min-height: 180px;',
         });
-        const list = new St.BoxLayout({ vertical: true });
+        const list = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+        });
 
         const renderTasks = (focusIdx = -1) => {
             list.destroy_all_children();

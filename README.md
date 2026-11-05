@@ -2,7 +2,7 @@
 
 A fast, lightweight notes and tasks extension for GNOME Shell.
 
-![GNOME Shell](https://img.shields.io/badge/GNOME_Shell-45%20%7C%2046%20%7C%2047%20%7C%2048%20%7C%2049%20%7C%2050-blue?logo=gnome&logoColor=white)
+![GNOME Shell](https://img.shields.io/badge/GNOME_Shell-48%20%7C%2049%20%7C%2050%20%7C%2051-blue?logo=gnome&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPL--2.0--or--later-green)
 
 ## Features
@@ -138,7 +138,7 @@ zip -r quicknotes@cloudchitect.com.zip \
 
 ## Requirements
 
-- GNOME Shell 45, 46, 47, 48, 49, or 50
+- GNOME Shell 48, 49, 50 or 51
 - No additional dependencies
 
 ## License
