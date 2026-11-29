@@ -253,8 +253,8 @@ export default class QuickNotesExtension extends Extension {
         menuItem.add_child(this._mainBox);
         this._indicator.menu.addMenuItem(menuItem);
 
-        // Clipboard: intercept Ctrl+C/V/X/A in capture phase
-        // before the popup menu system swallows them
+        // Clipboard: intercept Ctrl+C/V/X/A/Z in capture phase
+        // before the popup menu system swallows them (for Tasks St.Entry)
         this._mainBox.connect('captured-event', (_actor, event) => {
             if (event.type() !== Clutter.EventType.KEY_PRESS)
                 return Clutter.EVENT_PROPAGATE;
@@ -273,12 +273,59 @@ export default class QuickNotesExtension extends Extension {
         this._indicator.menu.connectObject(
             'open-state-changed', async (_m, open) => {
                 if (open) {
+                    this._raiseIMEPopup();
                     await this._loadData();
                     this._renderUI();
                 }
             },
             this
         );
+    }
+
+    // ==========================================
+    //  IME CANDIDATE POPUP Z-ORDER FIX
+    // ==========================================
+
+    /**
+     * Locate the IBus/Fcitx candidate popup actor inside uiGroup, if present.
+     */
+    _findIMECandidatePopup() {
+        try {
+            const uiGroup = Main.layoutManager.uiGroup;
+            for (const child of uiGroup.get_children()) {
+                if (typeof child.has_style_class_name === 'function' &&
+                    child.has_style_class_name('candidate-popup-boxpointer'))
+                    return child;
+            }
+        } catch (_e) {
+            // Silently ignore — IME popup may not exist
+        }
+        return null;
+    }
+
+    /** Return true when the IME candidate popup is currently visible on screen. */
+    _isIMEPopupVisible() {
+        const popup = this._findIMECandidatePopup();
+        return Boolean(popup && popup.visible);
+    }
+
+    /**
+     * Raise IBus/Fcitx candidate popup above our panel menu popup.
+     *
+     * When a PanelMenu popup opens, its BoxPointer is raised above earlier
+     * Main.layoutManager.uiGroup siblings. Any pre-existing IBus candidate
+     * popup (style class 'candidate-popup-boxpointer') ends up below it,
+     * making CJK input method candidate words obscured by the input box.
+     */
+    _raiseIMEPopup() {
+        try {
+            const popup = this._findIMECandidatePopup();
+            const uiGroup = Main.layoutManager.uiGroup;
+            if (popup && uiGroup.get_last_child() !== popup)
+                uiGroup.set_child_above_sibling(popup, null);
+        } catch (_e) {
+            // Silently ignore — IME popup may not exist
+        }
     }
 
     // ==========================================
@@ -609,8 +656,20 @@ export default class QuickNotesExtension extends Extension {
         this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
             this._focusTimer = null;
             this._focusTarget?.grab_key_focus();
+            this._raiseIMEPopup();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    /** Insert a newline at the current cursor position, replacing any selection. */
+    _insertNewline(ct) {
+        if (ct.get_selection())
+            this._pushUndo();
+        ct.delete_selection();
+        const rawPos = ct.get_cursor_position();
+        ct.insert_text('\n', rawPos);
+        ct.set_cursor_position(rawPos < 0 ? -1 : rawPos + 1);
+        return Clutter.EVENT_STOP;
     }
 
     // ==========================================
@@ -630,6 +689,7 @@ export default class QuickNotesExtension extends Extension {
             editable: true,
             selectable: true,
             activatable: false,
+            single_line_mode: false,
             reactive: true,
             line_wrap: true,
             line_wrap_mode: Pango.WrapMode.WORD_CHAR,
@@ -660,16 +720,27 @@ export default class QuickNotesExtension extends Extension {
             this._scheduleUndoCapture();
         });
 
-        // Handle Ctrl+shortcuts directly on the Clutter.Text.
+        // Handle Ctrl+shortcuts and Enter/Shift+Enter directly on Clutter.Text.
         // In GNOME 48+, raw Clutter actors may not participate in the
-        // captured-event phase on ancestor St widgets, so the _mainBox
-        // handler never fires for Notes.  This direct handler fixes that.
+        // captured-event phase on ancestor St widgets, and in GNOME 51
+        // Clutter.Text inside a PopupMenu may not insert newlines on Return.
         textActor.connect('key-press-event', (_actor, event) => {
             const state = event.get_state();
             if (state & Clutter.ModifierType.CONTROL_MASK)
                 return this._handleClipboard(event);
+
+            const sym = event.get_key_symbol();
+            if ((sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter) &&
+                !(state & (Clutter.ModifierType.MOD1_MASK | Clutter.ModifierType.SUPER_MASK)) &&
+                !this._isIMEPopupVisible()) {
+                return this._insertNewline(textActor);
+            }
+
             return Clutter.EVENT_PROPAGATE;
         });
+
+        // Raise IME candidate popup when focus enters the text editor
+        textActor.connect('key-focus-in', () => this._raiseIMEPopup());
 
         if (content.text) this._applyMarkdown(textActor);
 
@@ -829,6 +900,9 @@ export default class QuickNotesExtension extends Extension {
                 });
 
                 if (!firstEntry) firstEntry = entry;
+
+                // Raise IME candidate popup when focus enters a task entry
+                entry.connect('key-focus-in', () => this._raiseIMEPopup());
 
                 entry.clutter_text.connect('text-changed', () => {
                     if (this._isMutating) return;
