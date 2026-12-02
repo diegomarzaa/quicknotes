@@ -290,15 +290,10 @@ export default class QuickNotesExtension extends Extension {
      * Locate the IBus/Fcitx candidate popup actor inside uiGroup, if present.
      */
     _findIMECandidatePopup() {
-        try {
-            const uiGroup = Main.layoutManager.uiGroup;
-            for (const child of uiGroup.get_children()) {
-                if (typeof child.has_style_class_name === 'function' &&
-                    child.has_style_class_name('candidate-popup-boxpointer'))
-                    return child;
-            }
-        } catch (_e) {
-            // Silently ignore — IME popup may not exist
+        for (const child of Main.layoutManager.uiGroup.get_children()) {
+            if (child instanceof St.Widget &&
+                child.has_style_class_name('candidate-popup-boxpointer'))
+                return child;
         }
         return null;
     }
@@ -318,14 +313,10 @@ export default class QuickNotesExtension extends Extension {
      * making CJK input method candidate words obscured by the input box.
      */
     _raiseIMEPopup() {
-        try {
-            const popup = this._findIMECandidatePopup();
-            const uiGroup = Main.layoutManager.uiGroup;
-            if (popup && uiGroup.get_last_child() !== popup)
-                uiGroup.set_child_above_sibling(popup, null);
-        } catch (_e) {
-            // Silently ignore — IME popup may not exist
-        }
+        const popup = this._findIMECandidatePopup();
+        const uiGroup = Main.layoutManager.uiGroup;
+        if (popup && uiGroup.get_last_child() !== popup)
+            uiGroup.set_child_above_sibling(popup, null);
     }
 
     // ==========================================
@@ -334,8 +325,6 @@ export default class QuickNotesExtension extends Extension {
 
     /**
      * Resolve the focused actor → underlying Clutter.Text.
-     * Uses direct reference comparison (robust across GNOME versions)
-     * instead of instanceof which can be unreliable for Clutter types.
      */
     _getFocusedClutterText() {
         const focused = global.stage.get_key_focus();
@@ -346,12 +335,10 @@ export default class QuickNotesExtension extends Extension {
             return focused;
 
         // Tasks tab: St.Entry has a .clutter_text accessor
-        if (focused.clutter_text) return focused.clutter_text;
+        if (focused instanceof St.Entry)
+            return focused.clutter_text;
 
-        // Fallback: duck-type check for any Clutter.Text
-        if (typeof focused.get_selection === 'function'
-            && typeof focused.delete_selection === 'function'
-            && typeof focused.set_cursor_position === 'function')
+        if (focused instanceof Clutter.Text)
             return focused;
 
         return null;
@@ -858,7 +845,7 @@ export default class QuickNotesExtension extends Extension {
             textActor.set_color(fg);
             textActor.set_cursor_color(fg);
 
-            const sel = fg.copy ? fg.copy() : node.get_foreground_color();
+            const sel = fg.copy();
             sel.alpha = 76;
             textActor.set_selection_color(sel);
             textActor.set_selected_text_color(fg);
