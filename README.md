@@ -30,7 +30,7 @@ This is a fork of [QuickNotes](https://gitlab.gnome.org/josechu/quicknotes) by J
 ![Choosing an action when dropping a Markdown file onto a pinned note](images/drop-menu.png)
 
 - **Native light & dark theme** via `stylesheet.css`, automatic accent color detection (GNOME 47+ `accent-color` and Ubuntu Yaru variants), WCAG tab contrast, top bar position (`left`/`center`/`right`), optional **global shortcut**, **middle-click** on the top bar icon to toggle floating notes, and automatic hiding in fullscreen and Activities Overview.
-- **Zero external CLI dependencies:** uses the native `org.freedesktop.portal.FileChooser` D-Bus portal (no `zenity` needed).
+- **Native file picker:** uses the `org.freedesktop.portal.FileChooser` D-Bus portal (no `zenity` needed).
 
 ### Pin one tab & styles
 
@@ -78,6 +78,7 @@ Organized into three pages (**General**, **Tabs**, **Data**) with interactive li
 
 - **GNOME Shell 45, 46, 47, 48, 49, 50, or 51** (Ubuntu 23.10–26.10+, Fedora 39–45, Arch, Debian)
 - `xdg-desktop-portal` (installed by default on GNOME desktops) for the in-panel file picker
+- On X11, `gjs` and GTK 3 (installed by default on Ubuntu) to drop files onto notes
 
 ## Installation
 
@@ -137,6 +138,7 @@ Internal notes are stored in `~/.local/share/quicknotes/data.json`.
 | `lib/linkedNote.js` | Local file reader/writer with etag conflicts and CRLF preservation |
 | `lib/fileChooser.js` | Native XDG Desktop Portal file chooser (D-Bus) |
 | `lib/fileDrop.js` | External drag-and-drop monitor (`Meta.Dnd` + `Meta.Selection`), URI classification, and link helpers |
+| `lib/dropShield.js` | X11 helper process that lets GTK 4 apps such as Files drop onto notes |
 | `lib/storage.js` | `data.json`, GSettings tab/pin persistence, and orphan cleanup |
 | `lib/floating.js` | Floating boxes, Alt+Drag, snapping, resizing, pinned note styles, and scroll-synced Notebook rules |
 | `lib/liquidGlass.js` | Native live `Shell.BlurEffect(BACKGROUND)` backdrop with scoped clipped-redraw control |

@@ -124,6 +124,11 @@ export default class QuickNotesExtension extends Extension {
 
         this._fileDrop = new FileDropMonitor({
             findTarget: (x, y) => this._findDropTarget(x, y),
+            getDropBoxes: () => [
+                ...[...this._pins.values()].map(p => p.box),
+                this._floatBox,
+                this._indicator?.menu?.isOpen ? this._root : null,
+            ].filter(box => box?.visible && box.mapped),
             onHoverChange: (target, items) => this._onDropHover(target, items),
             onDrop: (target, items, x, y, shiftHeld) =>
                 this._handleExternalDrop(target, items, x, y, shiftHeld),
