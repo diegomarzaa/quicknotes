@@ -9,6 +9,11 @@ import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 
 import { LinkedNote } from './linkedNote.js';
+import { MarkdownParser } from './markdown.js';
+
+const MIN_WIDTH = 250;
+const MIN_HEIGHT = 150;
+const TAB_COLORS = ['#3584e4', '#2ec27e', '#e66100', '#9141ac', '#c64600', '#e01b24'];
 
 export default class QuickNotesExtension extends Extension {
 
@@ -22,38 +27,56 @@ export default class QuickNotesExtension extends Extension {
         this._focusTimer = null;
         this._themeTimer = null;
         this._taskFocusTimer = null;
-        this._focusTarget = null;
         this._isMutating = false;
 
         // Notes stored in the user's own files, keyed by tab ID
         this._linkedNotes = new Map();
-        this._linkedBar = null;
         this._renderSerial = 0;
+        this._changedNotes = new Set();
+
+        // Panel interaction
+        this._laters = new Set();
+        this._drag = null;
+        this._floatBox = null;
+        this._lastPress = 0;
+        this._lastTabClick = null;
+        this._renamingTab = null;
+        this._renameEntry = null;
+        this._adding = false;
+        this._chooser = null;
 
         // Undo / redo stacks keyed by tab ID
         this._undoStacks = {};
         this._redoStacks = {};
         this._undoTimer = null;
 
-        // Pre-compile markdown regexes once
-        this._mdRules = [
-            { re: /^(#{1,3})\s+(.+)$/gm,                       type: 'heading' },
-            { re: /\*\*(.+?)\*\*/g,                             type: 'bold' },
-            { re: /(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g,       type: 'italic' },
-            { re: /`([^`]+)`/g,                                 type: 'code' },
-            { re: /~~(.+?)~~/g,                                 type: 'strike' },
-        ];
+        // Tab contents are built once and then shown or hidden
+        this._views = new Map();
+        this._view = null;
+        this._addView = null;
+        this._shownTabId = null;
 
         this._setupStorage();
         this._data = { activeTabId: '1', content: {} };
         this._buildPanel();
         this._renderUI();
-        this._loadData().then(() => this._renderUI());
+        this._reloadData();
 
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+
+        // Also runs after unlocking the screen, which restarts extensions
+        if (this._settings.get_boolean('detached')) this._detach();
     }
 
     disable() {
+        this._drag?.end();
+        this._chooser?.force_exit();
+        this._chooser = null;
+        for (const id of this._laters) GLib.source_remove(id);
+        this._laters.clear();
+        this._renameEntry = null;
+        this._renamingTab = null;
+
         // Remove all tracked main-loop sources
         if (this._saveTimeout) {
             GLib.source_remove(this._saveTimeout);
@@ -79,22 +102,35 @@ export default class QuickNotesExtension extends Extension {
         // Disconnect all signals registered via connectObject
         this._settings?.disconnectObject(this);
         this._indicator?.menu?.disconnectObject(this);
+        Main.layoutManager.disconnectObject(this);
 
         if (this._data) this._saveSync();
         for (const note of new Set(this._linkedNotes.values())) note.close();
         this._linkedNotes.clear();
-        this._linkedBar = null;
         this._renderSerial++;
 
+        this._floatBox?.destroy();
+        this._floatBox = null;
         this._indicator?.destroy();
         this._indicator = null;
-        this._focusTarget = null;
+        this._views = null;
+        this._view = null;
+        this._addView = null;
         this._notesTextActor = null;
         this._settings = null;
         this._data = null;
         this._undoStacks = null;
         this._redoStacks = null;
-        this._mdRules = null;
+    }
+
+    /** Run something later, unless the extension stops first. */
+    _later(callback, ms = 0) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._laters.delete(id);
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._laters.add(id);
     }
 
 
@@ -109,6 +145,13 @@ export default class QuickNotesExtension extends Extension {
         if (!dir.query_exists(null))
             dir.make_directory_with_parents(null);
         this._saveFile = dir.get_child('data.json');
+    }
+
+    async _reloadData() {
+        await this._loadData();
+        if (!this._settings) return;
+        for (const id of [...this._views.keys()]) this._dropView(id);
+        this._renderUI();
     }
 
     _loadData() {
@@ -219,6 +262,10 @@ export default class QuickNotesExtension extends Extension {
         return [{ id: '1', title: 'Notes', color: '#808080', type: 'text' }];
     }
 
+    _saveTabDefs(defs) {
+        this._settings.set_string('tab-definitions', JSON.stringify(defs));
+    }
+
     _getContent(tabId, tabType) {
         // Linked notes expose the same `text` property as internal content
         if (tabType === 'text' && this._linkedNotes.has(tabId))
@@ -246,7 +293,7 @@ export default class QuickNotesExtension extends Extension {
                 const note =
                     [...previous.values(), ...this._linkedNotes.values()]
                         .find(n => n.path === path) ??
-                    new LinkedNote(path, () => this._refreshLinkedBar());
+                    this._openNote(path);
                 this._linkedNotes.set(tab.id, note);
             }
             if (previous.get(tab.id) !== this._linkedNotes.get(tab.id))
@@ -258,6 +305,41 @@ export default class QuickNotesExtension extends Extension {
             if (!inUse.has(note)) note.close();
     }
 
+    _openNote(path) {
+        const note = new LinkedNote(path, () => this._refreshLinkedBar(), () => {
+            // Programs often touch a file several times per save
+            if (this._changedNotes.has(note)) return;
+            this._changedNotes.add(note);
+            this._later(() => {
+                this._changedNotes.delete(note);
+                this._reloadNote(note);
+            }, 300);
+        });
+        return note;
+    }
+
+    /**
+     * Show changes made by other programs. Hidden panels wait until opened.
+     */
+    async _reloadNote(note) {
+        if (!this._floatBox && !this._indicator.menu.isOpen) return;
+        const changed = await note.load();
+        const ids = [...this._linkedNotes].filter(([, n]) => n === note).map(([id]) => id);
+
+        for (const id of ids) {
+            // Undoing past an external change would silently revert it
+            if (changed) this._clearUndo(id);
+            const view = this._views.get(id);
+            if (!view) continue;
+            if (Boolean(view.textActor) !== note.ready) this._dropView(id);
+            else if (view.textActor) this._setViewText(view, note.text);
+        }
+
+        if (!ids.includes(this._data?.activeTabId)) return;
+        if (this._view) this._refreshLinkedBar();
+        else this._renderUI();
+    }
+
     _saveLinkedNotes() {
         for (const note of new Set(this._linkedNotes.values())) note.save();
     }
@@ -267,34 +349,22 @@ export default class QuickNotesExtension extends Extension {
         delete this._redoStacks[tabId];
     }
 
-    async _buildLinkedView(tab) {
+    async _loadLinkedView(tab, note) {
         const serial = this._renderSerial;
-        const note = this._linkedNotes.get(tab.id);
-        const changed = await note.load();
+        if (await note.load()) this._clearUndo(tab.id);
 
-        // The tab was switched or the extension disabled meanwhile
+        // Unless the tab was switched or the extension disabled meanwhile
         if (serial !== this._renderSerial) return;
-
-        // Undoing past an external change would silently revert it
-        if (changed) this._clearUndo(tab.id);
-
-        this._linkedBar = new St.BoxLayout({ vertical: true, x_expand: true });
-        this._contentArea.add_child(this._linkedBar);
-        this._refreshLinkedBar();
-
-        if (note.ready) {
-            this._buildTextView(tab);
-            this._scheduleFocus();
-        }
+        this._showView(tab, this._createView(tab, note));
+        this._scheduleFocus();
     }
 
     /** Show save errors and conflicts above the editor; empty otherwise. */
     _refreshLinkedBar() {
-        if (!this._linkedBar) return;
-        this._linkedBar.destroy_all_children();
-
-        const note = this._linkedNotes.get(this._activeTab().id);
-        if (!note?.conflict && !note?.error) return;
+        const { bar, note } = this._view ?? {};
+        if (!bar) return;
+        bar.destroy_all_children();
+        if (!note.conflict && !note.error) return;
 
         const label = new St.Label({
             text: note.conflict
@@ -304,7 +374,7 @@ export default class QuickNotesExtension extends Extension {
         });
         label.clutter_text.line_wrap = true;
         label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
-        this._linkedBar.add_child(label);
+        bar.add_child(label);
 
         if (!note.conflict) return;
         const buttons = new St.BoxLayout({ style: 'padding-bottom: 6px;' });
@@ -324,7 +394,7 @@ export default class QuickNotesExtension extends Extension {
             });
             buttons.add_child(btn);
         }
-        this._linkedBar.add_child(buttons);
+        bar.add_child(buttons);
     }
 
     // ==========================================
@@ -338,31 +408,68 @@ export default class QuickNotesExtension extends Extension {
             style_class: 'system-status-icon',
         }));
 
-        const menuItem = new PopupMenu.PopupBaseMenuItem({
-            reactive: true, can_focus: false, activate: false,
+        // The theme lightens hovered menu items, which here is the whole panel
+        this._menuItem = new PopupMenu.PopupBaseMenuItem({
+            reactive: true, can_focus: false, activate: false, hover: false,
         });
+        this._menuItem.set_style('background-color: transparent;');
 
         this._mainBox = new St.BoxLayout({
-            vertical: true,
-            style: 'width: 350px; min-height: 250px;',
+            vertical: true, x_expand: true, y_expand: true,
         });
 
         this._headerBar = new St.BoxLayout({ x_expand: true, style: 'padding-bottom: 6px;' });
-        this._tabBar = new St.BoxLayout({ x_expand: true });
+        this._tabBar = new St.BoxLayout();
 
-        const gear = new St.Button({
-            child: new St.Icon({
-                icon_name: 'emblem-system-symbolic', icon_size: 14, style: 'color: #aaa;',
-            }),
-            style: 'padding: 4px 2px;',
+        // Tabs that do not fit are reached with the mouse wheel
+        const tabScroll = this._tabScroll = new St.ScrollView({
+            x_expand: true,
+            hscrollbar_policy: St.PolicyType.EXTERNAL,
+            vscrollbar_policy: St.PolicyType.NEVER,
         });
-        gear.connect('clicked', () => {
+        tabScroll.add_child(this._tabBar);
+        tabScroll.connect('scroll-event', (_a, event) => {
+            // X11 sends each wheel step twice, the second one emulated
+            if (event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED)
+                return Clutter.EVENT_STOP;
+            const steps = {
+                [Clutter.ScrollDirection.UP]: -1, [Clutter.ScrollDirection.LEFT]: -1,
+                [Clutter.ScrollDirection.DOWN]: 1, [Clutter.ScrollDirection.RIGHT]: 1,
+            };
+            const direction = event.get_scroll_direction();
+            const step = direction === Clutter.ScrollDirection.SMOOTH
+                ? event.get_scroll_delta().reduce((a, b) => a + b, 0)
+                : steps[direction] ?? 0;
+            tabScroll.hadjustment.value += step * 40;
+            return Clutter.EVENT_STOP;
+        });
+
+        const headerButton = (gicon, onClick, icon_size = 14) => {
+            const icon = new St.Icon({
+                gicon, icon_size, style: 'color: #aaa;', y_align: Clutter.ActorAlign.CENTER,
+            });
+            const btn = new St.Button({ child: icon, style: 'padding: 4px 3px;' });
+            btn.connect('clicked', onClick);
+            this._headerBar.add_child(btn);
+            return icon;
+        };
+
+        this._headerBar.add_child(tabScroll);
+        headerButton(new Gio.ThemedIcon({ name: 'list-add-symbolic' }), () => {
+            this._adding = !this._adding;
+            this._renderUI();
+        });
+        // Deferred: both move the button that is being clicked
+        const pin = Gio.FileIcon.new(
+            this.dir.get_child('icons').get_child('quicknotes-pin-symbolic.svg'));
+        this._pinIcon = headerButton(pin, () => this._later(() => {
+            if (this._floatBox) this._attach();
+            else this._detach();
+        }), 16);
+        headerButton(new Gio.ThemedIcon({ name: 'emblem-system-symbolic' }), () => {
             this._indicator.menu.close();
             this.openPreferences();
         });
-
-        this._headerBar.add_child(this._tabBar);
-        this._headerBar.add_child(gear);
 
         this._contentArea = new St.BoxLayout({
             vertical: true,
@@ -371,8 +478,41 @@ export default class QuickNotesExtension extends Extension {
 
         this._mainBox.add_child(this._headerBar);
         this._mainBox.add_child(this._contentArea);
-        menuItem.add_child(this._mainBox);
-        this._indicator.menu.addMenuItem(menuItem);
+
+        // Resize handles lie over the corners so they take no space from the text
+        this._root = new St.Widget({
+            layout_manager: new Clutter.BinLayout(), x_expand: true, y_expand: true,
+        });
+        this._root.add_child(this._mainBox);
+        const addHandle = (x_align, side) => {
+            const handle = new St.Widget({
+                reactive: true, x_expand: true, y_expand: true,
+                x_align, y_align: Clutter.ActorAlign.END,
+                style: `width: 12px; height: 12px;
+                        border-bottom: 2px solid rgba(128,128,128,0.6);
+                        border-${side}: 2px solid rgba(128,128,128,0.6);`,
+            });
+            handle.connect('button-press-event', (_a, event) => {
+                this._startResize(handle, event);
+                return Clutter.EVENT_STOP;
+            });
+            this._root.add_child(handle);
+            return handle;
+        };
+        this._leftHandle = addHandle(Clutter.ActorAlign.START, 'left');
+        this._rightHandle = addHandle(Clutter.ActorAlign.END, 'right');
+        this._rightHandle.hide();
+        this._applyPanelSize();
+
+        this._menuItem.add_child(this._root);
+        this._indicator.menu.addMenuItem(this._menuItem);
+
+        // While detached the menu is empty, so the icon brings the panel back
+        this._indicator.connect('button-press-event', () => {
+            if (!this._floatBox) return Clutter.EVENT_PROPAGATE;
+            this._later(() => this._attach());
+            return Clutter.EVENT_STOP;
+        });
 
         // Clipboard: intercept Ctrl+C/V/X/A/Z in capture phase
         // before the popup menu system swallows them (for Tasks St.Entry)
@@ -385,19 +525,21 @@ export default class QuickNotesExtension extends Extension {
         this._settings.connectObject(
             'changed::enable-tabs', () => this._renderUI(),
             'changed::tab-definitions', () => this._renderUI(),
-            'changed::data-version', async () => {
-                await this._loadData();
-                this._renderUI();
-            },
+            'changed::tab-min-width', () => this._renderUI(),
+            'changed::data-version', () => this._reloadData(),
             this
         );
         this._indicator.menu.connectObject(
-            'open-state-changed', async (_m, open) => {
+            'open-state-changed', (_m, open) => {
                 if (open) {
                     this._raiseIMEPopup();
-                    await this._loadData();
                     this._renderUI();
+                    // Shown at once; files are checked in the background
+                    const shown = [...this._views.values()].map(v => v.note);
+                    for (const note of new Set(shown)) if (note) this._reloadNote(note);
                 } else {
+                    this._renamingTab = null;
+                    this._adding = false;
                     // Leave files up to date for other programs right away
                     this._flushSave();
                 }
@@ -468,10 +610,20 @@ export default class QuickNotesExtension extends Extension {
         return null;
     }
 
+    /** Character of the text at a point of the screen. */
+    _charAt(ct, stageX, stageY) {
+        const [, x, y] = ct.transform_stage_point(stageX, stageY);
+        // Despite its name, this returns a byte offset
+        const byte = ct.coords_to_position(x, y);
+        const bytes = new TextEncoder().encode(ct.get_text());
+        return [...new TextDecoder().decode(bytes.slice(0, byte))].length;
+    }
+
     /** Normalise cursor position: -1 means "end of text". */
     _cursorPos(ct) {
         const pos = ct.get_cursor_position();
-        return pos < 0 ? (ct.get_text() || '').length : pos;
+        // Clutter counts characters, JavaScript counts UTF-16 units (emoji: 2)
+        return pos < 0 ? [...ct.get_text()].length : pos;
     }
 
     _handleClipboard(event) {
@@ -479,11 +631,25 @@ export default class QuickNotesExtension extends Extension {
         const ctrl = state & Clutter.ModifierType.CONTROL_MASK;
         if (!ctrl) return Clutter.EVENT_PROPAGATE;
 
+        // The entry for renaming tabs handles its own shortcuts
+        if (this._renameEntry) return Clutter.EVENT_PROPAGATE;
+
         const ct = this._getFocusedClutterText();
         if (!ct) return Clutter.EVENT_PROPAGATE;
 
         const sym = event.get_key_symbol();
         const shift = state & Clutter.ModifierType.SHIFT_MASK;
+
+        if (ct === this._notesTextActor) {
+            const marks = {
+                [Clutter.KEY_b]: '**', [Clutter.KEY_B]: '**',
+                [Clutter.KEY_i]: '*', [Clutter.KEY_I]: '*',
+                [Clutter.KEY_e]: '`', [Clutter.KEY_E]: '`',
+            };
+            const mark = shift && (sym === Clutter.KEY_x || sym === Clutter.KEY_X)
+                ? '~~' : marks[sym];
+            if (mark) return this._toggleMark(ct, mark);
+        }
 
         switch (sym) {
             case Clutter.KEY_c:
@@ -543,16 +709,67 @@ export default class QuickNotesExtension extends Extension {
                 this._isMutating = true;
 
                 ct.delete_selection();
-                const current = ct.get_text() || '';
+                const chars = [...ct.get_text()];
                 const pos = this._cursorPos(ct);
-                const updated =
-                    current.slice(0, pos) + text + current.slice(pos);
-                ct.set_text(updated);
-                ct.set_cursor_position(pos + text.length);
+                ct.set_text(
+                    chars.slice(0, pos).join('') + text + chars.slice(pos).join(''));
+                ct.set_cursor_position(pos + [...text].length);
 
                 this._isMutating = false;
                 this._syncAfterMutation();
             });
+        return Clutter.EVENT_STOP;
+    }
+
+    /** Add or remove a Markdown mark around the selection or the cursor. */
+    _toggleMark(ct, mark) {
+        const chars = [...ct.get_text()];
+        const cursor = this._cursorPos(ct);
+        const bound = ct.get_selection_bound();
+        const other = bound < 0 ? chars.length : bound;
+        let [start, end] = [Math.min(cursor, other), Math.max(cursor, other)];
+
+        // Marks next to spaces are not valid Markdown
+        while (start < end && /\s/.test(chars[start])) start++;
+        while (end > start && /\s/.test(chars[end - 1])) end--;
+
+        const n = mark.length;
+        const run = (from, step, limit) => {
+            let count = 0;
+            while (from !== limit && chars[from] === mark[0]) {
+                count++;
+                from += step;
+            }
+            return count;
+        };
+        // '*' is italic, '**' bold and '***' both
+        const has = (count) => mark === '*' ? count % 2 === 1 : count >= n;
+
+        if (has(run(start, 1, end)) && has(run(end - 1, -1, start - 1)) &&
+            end - start > 2 * n) {
+            // The marks are inside the selection
+            chars.splice(end - n, n);
+            chars.splice(start, n);
+            end -= 2 * n;
+        } else if (has(run(start - 1, -1, -1)) && has(run(end, 1, chars.length))) {
+            // The marks are around the selection
+            chars.splice(end, n);
+            chars.splice(start - n, n);
+            start -= n;
+            end -= n;
+        } else {
+            chars.splice(end, 0, ...mark);
+            chars.splice(start, 0, ...mark);
+            start += n;
+            end += n;
+        }
+
+        this._pushUndo();
+        this._isMutating = true;
+        ct.set_text(chars.join(''));
+        ct.set_selection(end, start); // the first one is the cursor
+        this._isMutating = false;
+        this._syncAfterMutation();
         return Clutter.EVENT_STOP;
     }
 
@@ -677,8 +894,8 @@ export default class QuickNotesExtension extends Extension {
             this._queueSave();
             this._isMutating = false;
             // Re-render task list to reflect restored state
-            this._contentArea.destroy_all_children();
-            this._buildTasksView(tab);
+            this._dropView(tab.id);
+            this._renderUI();
         } else {
             content.text = snapshot.text;
             this._queueSave();
@@ -713,16 +930,372 @@ export default class QuickNotesExtension extends Extension {
     }
 
     // ==========================================
+    //  PANEL SIZE & DETACHING
+    // ==========================================
+
+    _applyPanelSize(
+        width = this._settings.get_int('panel-width'),
+        height = this._settings.get_int('panel-height')
+    ) {
+        // Without the menu around it, a long note would grow without limit
+        if (!height && this._floatBox) height = 300;
+        this._mainBox.set_style(
+            `width: ${width}px; ${height ? `height: ${height}px;` : 'min-height: 250px;'}`);
+    }
+
+    /** Follow the pointer until the button is released. */
+    _startDrag(actor, event, onMove, onEnd) {
+        this._drag?.end();
+        const [x0, y0] = event.get_coords();
+        const grab = global.stage.grab(actor);
+        const drag = {
+            end: () => {
+                if (this._drag !== drag) return;
+                this._drag = null;
+                actor.disconnect(id);
+                grab.dismiss();
+                onEnd();
+            },
+        };
+        const id = actor.connect('captured-event', (_a, ev) => {
+            switch (ev.type()) {
+                case Clutter.EventType.MOTION: {
+                    const [x, y] = ev.get_coords();
+                    onMove(x - x0, y - y0, x, y);
+                    return Clutter.EVENT_STOP;
+                }
+                case Clutter.EventType.BUTTON_RELEASE:
+                    drag.end();
+                    return Clutter.EVENT_STOP;
+                default:
+                    return Clutter.EVENT_PROPAGATE;
+            }
+        });
+        this._drag = drag;
+    }
+
+    _startResize(handle, event) {
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const monitor = Main.layoutManager.findMonitorForActor(this._root) ??
+            Main.layoutManager.primaryMonitor;
+        const { width: w0, height: h0 } = this._mainBox;
+
+        let widthFor = (dx) => w0 + dx;
+        if (!this._floatBox) {
+            // The menu is centred on the icon until it hits the screen edge;
+            // from there on it only grows to the left.
+            const border = this._indicator.menu.actor.width - w0;
+            const [iconX] = this._indicator.get_transformed_position();
+            const right = monitor.x + monitor.width - iconX - this._indicator.width / 2;
+            const total = w0 + border;
+            const left0 = total / 2 <= right ? total / 2 : total - right;
+            widthFor = (dx) => {
+                const left = left0 - dx;
+                return left + Math.min(left, right) - border;
+            };
+        }
+
+        const clamp = (value, min, max) =>
+            Math.round(Math.min(Math.max(value, min * scale), max) / scale);
+        let size = null;
+        this._startDrag(handle, event, (dx, dy) => {
+            size = [
+                clamp(widthFor(dx), MIN_WIDTH, monitor.width * 0.9),
+                clamp(h0 + dy, MIN_HEIGHT, monitor.height * 0.85),
+            ];
+            this._applyPanelSize(...size);
+        }, () => {
+            if (!size) return;
+            this._settings.set_int('panel-width', size[0]);
+            this._settings.set_int('panel-height', size[1]);
+        });
+    }
+
+    /** Move the panel out of the menu, floating above every window. */
+    _detach() {
+        if (this._floatBox) return;
+        let [x, y] = this._settings.get_value('detached-position').deepUnpack();
+        if (x < 0 || y < 0) [x, y] = this._root.get_transformed_position();
+
+        this._indicator.menu.close();
+        this._menuItem.remove_child(this._root);
+        this._menuItem.hide(); // an empty menu does not open
+
+        this._floatBox = new St.BoxLayout({
+            style_class: 'popup-menu popup-menu-content',
+            style: 'padding: 6px; margin: 0; min-width: 0;',
+            reactive: true,
+        });
+        this._floatBox.add_child(this._root);
+        this._floatBox.connect('captured-event', (_a, event) => {
+            if (event.type() === Clutter.EventType.BUTTON_PRESS)
+                this._lastPress = GLib.get_monotonic_time();
+            return Clutter.EVENT_PROPAGATE;
+        });
+        // Reached only when pressing outside tabs, buttons and text
+        this._floatBox.connect('button-press-event', (_a, event) => {
+            const [startX, startY] = this._floatBox.get_position();
+            this._startDrag(this._floatBox, event,
+                (dx, dy) => this._moveFloat(startX + dx, startY + dy),
+                () => this._saveFloatPosition());
+            return Clutter.EVENT_STOP;
+        });
+        Main.layoutManager.addChrome(this._floatBox);
+        Main.layoutManager.connectObject('monitors-changed',
+            () => this._moveFloat(...this._floatBox.get_position()), this);
+
+        this._updateDetachedUI(true);
+        this._moveFloat(x, y);
+        this._saveFloatPosition();
+        this._renderUI();
+    }
+
+    _saveFloatPosition() {
+        this._settings.set_value('detached-position', new GLib.Variant(
+            '(ii)', this._floatBox.get_position().map(Math.round)));
+    }
+
+    /** Put the panel back under its icon, and open it. */
+    _attach() {
+        if (!this._floatBox) return;
+        this._drag?.end();
+        Main.layoutManager.disconnectObject(this);
+        this._floatBox.remove_child(this._root);
+        this._floatBox.destroy();
+        this._floatBox = null;
+
+        this._menuItem.add_child(this._root);
+        this._menuItem.show();
+        this._updateDetachedUI(false);
+        this._indicator.menu.open();
+    }
+
+    _updateDetachedUI(detached) {
+        this._settings.set_boolean('detached', detached);
+        this._leftHandle.visible = !detached;
+        this._rightHandle.visible = detached;
+        this._pinIcon.set_style(`color: ${detached ? '#3584e4' : '#aaa'};`);
+        this._applyPanelSize();
+    }
+
+    /** Keep part of the panel on screen so it can always be grabbed. */
+    _moveFloat(x, y) {
+        this._floatBox.set_position(
+            Math.round(Math.max(0, Math.min(x, global.stage.width - 80))),
+            Math.round(Math.max(0, Math.min(y, global.stage.height - 60))));
+    }
+
+    // ==========================================
+    //  TABS: BUTTONS, RENAMING, REORDERING, ADDING
+    // ==========================================
+
+    _buildTabButton(tab, isActive) {
+        const color = tab.color || '#808080';
+        const btn = new St.Button({ label: tab.title });
+        const base = `padding: 4px 12px; margin-right: 4px; border-radius: 4px;
+                      min-width: ${this._settings.get_int('tab-min-width')}px;`;
+        const restyle = () => btn.set_style(isActive
+            ? `${base} background-color: ${color}; color: #fff; font-weight: bold;`
+            : `${base}
+               background-color: ${this._hexToRgba(color, btn.hover ? 0.32 : 0.25)};
+               color: ${color};`);
+        const hoverId = btn.connect('notify::hover', restyle);
+        btn.connect('destroy', () => btn.disconnect(hoverId));
+        restyle();
+
+        // Drag to reorder: swap with a neighbour when passing its centre
+        let pressX = null;
+        let dragged = false;
+        btn.connect('button-press-event', (_a, event) => {
+            pressX = event.get_coords()[0];
+            dragged = false;
+            return Clutter.EVENT_PROPAGATE;
+        });
+        btn.connect('motion-event', (_a, event) => {
+            if (pressX === null) return Clutter.EVENT_PROPAGATE;
+            const [x] = event.get_coords();
+            if (!dragged && Math.abs(x - pressX) < 8) return Clutter.EVENT_PROPAGATE;
+            dragged = true;
+
+            const siblings = this._tabBar.get_children();
+            const index = siblings.indexOf(btn);
+            // Added up by hand: positions are stale until the next layout
+            let edge = this._tabBar.get_transformed_position()[0];
+            const centres = siblings.map(child => {
+                const centre = edge + child.width / 2;
+                edge += child.width;
+                return centre;
+            });
+            if (index > 0 && x < centres[index - 1])
+                this._tabBar.set_child_at_index(btn, index - 1);
+            else if (index < siblings.length - 1 && x > centres[index + 1])
+                this._tabBar.set_child_at_index(btn, index + 1);
+            return Clutter.EVENT_STOP;
+        });
+        btn.connect('button-release-event', () => {
+            pressX = null;
+            if (!dragged) return Clutter.EVENT_PROPAGATE;
+            const order = this._tabBar.get_children().map(child => child._tabId);
+            this._later(() => this._saveTabDefs(this._getTabDefs().sort(
+                (a, b) => order.indexOf(a.id) - order.indexOf(b.id))));
+            return Clutter.EVENT_PROPAGATE;
+        });
+
+        btn.connect('clicked', () => {
+            if (dragged) return;
+            const now = GLib.get_monotonic_time();
+            const last = this._lastTabClick;
+            this._lastTabClick = { id: tab.id, time: now };
+            if (last?.id === tab.id && now - last.time < 400000) {
+                this._lastTabClick = null;
+                this._renamingTab = tab.id;
+            } else if (isActive && !this._adding) {
+                return;
+            }
+            this._adding = false;
+            this._data.activeTabId = tab.id;
+            this._queueSave();
+            this._renderUI();
+        });
+        return btn;
+    }
+
+    _buildRenameEntry(tab) {
+        const entry = new St.Entry({
+            text: tab.title, can_focus: true,
+            style: 'width: 110px; padding: 2px 6px; margin-right: 4px;',
+        });
+        const finish = (save) => {
+            if (this._renameEntry !== entry) return;
+            const title = entry.get_text().trim();
+            this._renameEntry = null;
+            this._renamingTab = null;
+            // Deferred: rendering destroys this entry
+            this._later(() => {
+                const defs = this._getTabDefs();
+                const def = defs.find(t => t.id === tab.id);
+                if (save && title && def && title !== def.title) {
+                    def.title = title;
+                    this._saveTabDefs(defs);
+                } else {
+                    this._renderUI();
+                }
+            });
+        };
+        entry.clutter_text.connect('activate', () => finish(true));
+        entry.clutter_text.connect('key-focus-in', () =>
+            entry.clutter_text.set_selection(0, -1));
+        // Closing the menu (Escape) cancels; clicking elsewhere saves
+        entry.clutter_text.connect('key-focus-out', () =>
+            finish(Boolean(this._floatBox) || this._indicator.menu.isOpen));
+        entry.clutter_text.connect('key-press-event', (_a, event) => {
+            if (event.get_key_symbol() !== Clutter.KEY_Escape)
+                return Clutter.EVENT_PROPAGATE;
+            finish(false);
+            return Clutter.EVENT_STOP;
+        });
+        return entry;
+    }
+
+    _buildAddView() {
+        const box = new St.BoxLayout({ vertical: true, x_expand: true });
+        const option = (label, onClick) => {
+            const btn = new St.Button({
+                label, x_align: Clutter.ActorAlign.START,
+                style: `padding: 6px 12px; margin-bottom: 6px; border-radius: 4px;
+                        background-color: rgba(128,128,128,0.2);`,
+            });
+            btn.connect('clicked', onClick);
+            box.add_child(btn);
+        };
+        option('Local note…', () => this._chooseFile(false));
+        option('New local note…', () => this._chooseFile(true));
+        option('Quick note', () => this._addTab({ title: 'Notes', type: 'text' }));
+        option('Task list', () => this._addTab({ title: 'Tasks', type: 'tasks' }));
+        this._addView = box;
+        this._contentArea.add_child(box);
+    }
+
+    _addTab(tab) {
+        const defs = this._getTabDefs();
+        const used = defs.map(t => t.color);
+        tab.id = String(Date.now());
+        tab.color = TAB_COLORS.find(c => !used.includes(c)) ??
+            TAB_COLORS[defs.length % TAB_COLORS.length];
+
+        this._adding = false;
+        this._data.activeTabId = tab.id;
+        this._queueSave();
+        // Local notes are named after their file; the others need a name
+        if (!tab.file) this._renamingTab = tab.id;
+        this._settings.set_boolean('enable-tabs', true);
+        this._saveTabDefs([...defs, tab]);
+    }
+
+    /** The shell has no file dialog of its own, so zenity shows it. */
+    _chooseFile(create) {
+        const last = this._getTabDefs().map(t => t.file).filter(Boolean).pop();
+        const dir = last ? GLib.path_get_dirname(last) : GLib.get_home_dir();
+        const argv = [
+            'zenity', '--file-selection',
+            `--title=${create ? 'Create note' : 'Link note'}`,
+            `--filename=${dir}/${create ? 'Note.md' : ''}`,
+            '--file-filter=Notes (.md, .txt) | *.md *.txt',
+        ];
+        if (create) argv.push('--save');
+
+        const inMenu = !this._floatBox;
+        this._indicator.menu.close(); // it would block the dialog
+        this._chooser?.force_exit();
+        try {
+            const proc = Gio.Subprocess.new(argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+            this._chooser = proc;
+            proc.communicate_utf8_async(null, null, (_p, res) => {
+                if (this._chooser !== proc) return;
+                this._chooser = null;
+                try {
+                    const [, out] = proc.communicate_utf8_finish(res);
+                    let path = out?.replace(/\n$/, '');
+                    if (!path) return; // cancelled
+                    if (create) {
+                        if (!/\.(md|txt)$/i.test(path)) path += '.md';
+                        // An existing file is linked as is, never emptied
+                        const file = Gio.File.new_for_path(path);
+                        if (!file.query_exists(null))
+                            file.create(Gio.FileCreateFlags.NONE, null).close(null);
+                    }
+                    this._lastPress = GLib.get_monotonic_time();
+                    this._addTab({
+                        title: GLib.path_get_basename(path).replace(/\.(md|txt)$/i, ''),
+                        type: 'text', file: path,
+                    });
+                    if (inMenu && !this._floatBox) this._indicator.menu.open();
+                } catch (e) {
+                    Main.notifyError('QuickNotes', e.message);
+                }
+            });
+        } catch (e) {
+            Main.notifyError('QuickNotes', `Could not open the file dialog: ${e.message}`);
+        }
+    }
+
+    // ==========================================
     //  UI RENDERING
     // ==========================================
 
     _renderUI() {
-        this._focusTarget = null;
-        this._notesTextActor = null;
-        this._linkedBar = null;
+        // A floating panel must not steal the keyboard from other windows
+        const focus = global.stage.get_key_focus();
+        this._mayFocus = !this._floatBox ||
+            Boolean(focus && this._floatBox.contains(focus)) ||
+            GLib.get_monotonic_time() - this._lastPress < 1000000;
+
+        this._renameEntry = null;
         this._renderSerial++;
         this._tabBar.destroy_all_children();
-        this._contentArea.destroy_all_children();
+        this._addView?.destroy();
+        this._addView = null;
 
         const useTabs = this._settings.get_boolean('enable-tabs');
         const tabDefs = this._getTabDefs();
@@ -731,23 +1304,13 @@ export default class QuickNotesExtension extends Extension {
 
         if (useTabs) {
             for (const tab of tabDefs) {
-                const isActive = tab.id === active.id;
-                const color = tab.color || '#808080';
-                const btn = new St.Button({
-                    label: tab.title,
-                    style: isActive
-                        ? `padding: 4px 12px; margin-right: 4px; border-radius: 4px;
-                           background-color: ${color}; color: #fff; font-weight: bold;`
-                        : `padding: 4px 12px; margin-right: 4px; border-radius: 4px;
-                           background-color: ${this._hexToRgba(color, 0.25)};
-                           color: ${color};`,
-                });
-                btn.connect('clicked', () => {
-                    this._data.activeTabId = tab.id;
-                    this._queueSave();
-                    this._renderUI();
-                });
-                this._tabBar.add_child(btn);
+                let child;
+                if (tab.id === this._renamingTab)
+                    child = this._renameEntry = this._buildRenameEntry(tab);
+                else
+                    child = this._buildTabButton(tab, tab.id === active.id);
+                child._tabId = tab.id;
+                this._tabBar.add_child(child);
             }
         }
 
@@ -755,23 +1318,102 @@ export default class QuickNotesExtension extends Extension {
             `background-color: ${this._hexToRgba(active.color, 0.1)};
              border-radius: 8px; padding: 8px;`);
 
-        if (active.type === 'tasks')
-            this._buildTasksView(active);
-        else if (this._linkedNotes.has(active.id))
-            this._buildLinkedView(active);
-        else
-            this._buildTextView(active);
+        // Forget the contents of removed or changed tabs
+        for (const [id, view] of [...this._views]) {
+            const tab = tabDefs.find(t => t.id === id);
+            if (view.type !== tab?.type || view.note !== this._linkedNotes.get(id))
+                this._dropView(id);
+        }
+
+        const note = this._linkedNotes.get(active.id);
+        if (this._adding) {
+            this._showView(active, null);
+            this._buildAddView();
+        } else if (note && !note.ready && !this._views.has(active.id)) {
+            this._showView(active, null);
+            this._loadLinkedView(active, note);
+        } else {
+            this._showView(active,
+                this._views.get(active.id) ?? this._createView(active, note));
+        }
+
+        if (active.id !== this._shownTabId) {
+            this._shownTabId = active.id;
+            this._later(() => this._scrollToTab(active.id), 50); // after the layout
+        }
 
         // Always schedule focus after rendering so tab switches
         // and menu opens both result in a visible, active cursor.
         this._scheduleFocus();
     }
 
+    _scrollToTab(id) {
+        const btn = this._tabBar.get_children().find(child => child._tabId === id);
+        if (!btn) return;
+        const { x1, x2 } = btn.get_allocation_box();
+        const adjustment = this._tabScroll.hadjustment;
+        if (x1 < adjustment.value) adjustment.value = x1;
+        else if (x2 > adjustment.value + adjustment.page_size)
+            adjustment.value = x2 - adjustment.page_size;
+    }
+
+    _createView(tab, note) {
+        const view = {
+            type: tab.type, note,
+            actor: new St.BoxLayout({ vertical: true, x_expand: true, y_expand: true }),
+            bar: null, textActor: null, focusTarget: null,
+        };
+        this._views.set(tab.id, view);
+        this._contentArea.add_child(view.actor);
+
+        if (note) {
+            view.bar = new St.BoxLayout({ vertical: true, x_expand: true });
+            view.actor.add_child(view.bar);
+        }
+        if (tab.type === 'tasks') this._buildTasksView(tab, view);
+        else if (!note || note.ready) this._buildTextView(tab, view);
+        return view;
+    }
+
+    _showView(tab, view) {
+        for (const other of this._views.values()) other.actor.visible = other === view;
+        this._view = view;
+        this._notesTextActor = view?.textActor ?? null;
+        if (!view) return;
+        this._refreshLinkedBar();
+        // Another tab may show the same note
+        if (view.textActor) this._setViewText(view, this._getContent(tab.id, 'text').text);
+    }
+
+    _dropView(id) {
+        const view = this._views.get(id);
+        if (!view) return;
+        this._views.delete(id);
+        if (this._view === view) {
+            this._view = null;
+            this._notesTextActor = null;
+        }
+        view.actor.destroy();
+    }
+
+    /** Replace the text without treating it as typed by the user. */
+    _setViewText(view, text) {
+        const ct = view.textActor;
+        if (ct.get_text() === text) return;
+        const pos = ct.get_cursor_position();
+        this._isMutating = true;
+        ct.set_text(text);
+        ct.set_cursor_position(pos);
+        this._applyMarkdown(ct);
+        this._isMutating = false;
+    }
+
     _scheduleFocus() {
         if (this._focusTimer) GLib.source_remove(this._focusTimer);
         this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
             this._focusTimer = null;
-            this._focusTarget?.grab_key_focus();
+            if (!this._mayFocus) return GLib.SOURCE_REMOVE;
+            (this._renameEntry ?? this._view?.focusTarget)?.grab_key_focus();
             this._raiseIMEPopup();
             return GLib.SOURCE_REMOVE;
         });
@@ -783,8 +1425,28 @@ export default class QuickNotesExtension extends Extension {
             this._pushUndo();
         ct.delete_selection();
         const rawPos = ct.get_cursor_position();
-        ct.insert_text('\n', rawPos);
-        ct.set_cursor_position(rawPos < 0 ? -1 : rawPos + 1);
+
+        // Continue lists; Enter on an empty item ends the list
+        const chars = [...ct.get_text()];
+        const pos = this._cursorPos(ct);
+        const lineStart = chars.lastIndexOf('\n', pos - 1) + 1;
+        const before = pos ? chars.slice(lineStart, pos).join('') : '';
+        const item = before.match(/^(\s*)(?:([-*+])|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?/);
+        const atLineEnd = pos === chars.length || chars[pos] === '\n';
+        if (item && item[0] === before && atLineEnd) {
+            this._pushUndo();
+            ct.delete_text(lineStart, pos);
+            return Clutter.EVENT_STOP;
+        }
+
+        let text = '\n';
+        if (item) {
+            const [, indent, bullet, number, dot, space, box] = item;
+            text += indent + (bullet ?? `${Number(number) + 1}${dot}`) + space +
+                (box ? '[ ] ' : '');
+        }
+        ct.insert_text(text, rawPos);
+        ct.set_cursor_position(rawPos < 0 ? -1 : rawPos + text.length);
         return Clutter.EVENT_STOP;
     }
 
@@ -792,10 +1454,13 @@ export default class QuickNotesExtension extends Extension {
     //  TEXT VIEW — Clutter.Text (activatable:false → Enter = newline)
     // ==========================================
 
-    _buildTextView(tab) {
+    _buildTextView(tab, view) {
         const content = this._getContent(tab.id, 'text');
 
-        const scroll = new St.ScrollView({ x_expand: true, y_expand: true });
+        const scroll = new St.ScrollView({
+            x_expand: true, y_expand: true,
+            hscrollbar_policy: St.PolicyType.NEVER,
+        });
         const box = new St.BoxLayout({
             vertical: true, x_expand: true,
         });
@@ -809,8 +1474,15 @@ export default class QuickNotesExtension extends Extension {
             reactive: true,
             line_wrap: true,
             line_wrap_mode: Pango.WrapMode.WORD_CHAR,
-            x_expand: true,
+            x_expand: true, y_expand: true,
+            // Laying out a long note is slow, and by default it is done five
+            // times per key. The panel sets the width, so do not measure it;
+            // the height is set in _fitHeight()…
+            min_width: 1, natural_width: this._settings.get_int('panel-width'),
         });
+        // …and with a layout already queued, edits skip two more measurements
+        for (const signal of ['insert-text', 'delete-text'])
+            textActor.connect(signal, () => textActor.queue_relayout());
 
         // Apply proper theme-derived colors once the actor is mapped,
         // and also after a short delay as a reliability fallback.
@@ -858,14 +1530,69 @@ export default class QuickNotesExtension extends Extension {
         // Raise IME candidate popup when focus enters the text editor
         textActor.connect('key-focus-in', () => this._raiseIMEPopup());
 
+        // Bullets are drawn over the text: the note keeps its original '-'
+        const host = new St.Widget({
+            layout_manager: new Clutter.BinLayout(), x_expand: true, y_expand: true,
+            reactive: true,
+        });
+        // Clutter.Text ignores clicks below its last line
+        host.connect('button-press-event', (_a, event) => {
+            const anchor = this._charAt(textActor, ...event.get_coords());
+            textActor.grab_key_focus();
+            textActor.set_selection(anchor, anchor);
+            this._startDrag(host, event, (_dx, _dy, x, y) =>
+                textActor.set_selection(this._charAt(textActor, x, y), anchor), () => {});
+            return Clutter.EVENT_STOP;
+        });
+        // Without expanding, the layout would centre the bullets
+        const bulletLayer = new Clutter.Actor({ x_expand: true, y_expand: true });
+        host.add_child(textActor);
+        host.add_child(bulletLayer);
+
+        Object.assign(view, {
+            textActor, scroll, bulletLayer, focusTarget: textActor,
+            parser: new MarkdownParser(), bullets: [],
+        });
+        textActor._view = view;
         if (content.text) this._applyMarkdown(textActor);
 
-        this._focusTarget = textActor;
-        this._notesTextActor = textActor;
+        let queued = false;
+        const queueBullets = () => {
+            if (queued) return;
+            queued = true;
+            this._later(() => {
+                queued = false;
+                if (this._view !== view) return;
+                this._fitHeight(textActor);
+                this._updateBullets(view);
+            });
+        };
+        textActor.connect('notify::allocation', queueBullets);
+        textActor.connect('notify::mapped', queueBullets);
+        scroll.vadjustment.connect('notify::value', queueBullets);
+        scroll.vadjustment.connect('notify::page-size', queueBullets);
 
-        box.add_child(textActor);
+        // Keep the cursor in view while writing or moving it
+        let cursorMoved = false; // by the keyboard: notes open at the top
+        for (const signal of ['key-press-event', 'insert-text'])
+            textActor.connect(signal, () => { cursorMoved = true; });
+        const showCursor = () => {
+            if (this._view !== view || !cursorMoved) return;
+            const [ok, , y, lineHeight] =
+                textActor.position_to_coords(textActor.get_cursor_position());
+            if (!ok) return;
+            const adjustment = scroll.vadjustment;
+            if (y < adjustment.value)
+                adjustment.value = y;
+            else if (y + lineHeight > adjustment.value + adjustment.page_size)
+                adjustment.value = y + lineHeight - adjustment.page_size;
+        };
+        textActor.connect('cursor-changed', showCursor);
+        scroll.vadjustment.connect('notify::upper', showCursor);
+
+        box.add_child(host);
         scroll.add_child(box);
-        this._contentArea.add_child(scroll);
+        view.actor.add_child(scroll);
     }
 
     // ==========================================
@@ -873,94 +1600,91 @@ export default class QuickNotesExtension extends Extension {
     // ==========================================
 
     _applyMarkdown(textActor) {
+        const view = textActor._view;
         try {
-            const text = textActor.get_text();
-            if (!text) {
-                textActor.set_attributes(null);
-                return;
-            }
+            const { spans, bullets } = view.parser.parse(textActor.get_text());
+            view.bullets = bullets;
 
             const attrs = new Pango.AttrList();
-            const bm = this._buildByteMap(text);
-            const scales = [1.4, 1.2, 1.1];
+            const add = (attr, start, end) => {
+                attr.start_index = start;
+                attr.end_index = end;
+                attrs.insert(attr);
+            };
 
-            for (const rule of this._mdRules) {
-
-                for (const m of text.matchAll(rule.re)) {
-                    const bStart = bm[m.index];
-                    const bEnd = bm[m.index + m[0].length];
-
-                    switch (rule.type) {
-                        case 'heading': {
-                            const bold = Pango.attr_weight_new(Pango.Weight.BOLD);
-                            bold.start_index = bStart;
-                            bold.end_index = bEnd;
-                            attrs.insert(bold);
-                            const scale = Pango.attr_scale_new(
-                                scales[m[1].length - 1]);
-                            scale.start_index = bStart;
-                            scale.end_index = bEnd;
-                            attrs.insert(scale);
-                            break;
-                        }
-                        case 'bold': {
-                            const a = Pango.attr_weight_new(Pango.Weight.BOLD);
-                            a.start_index = bStart;
-                            a.end_index = bEnd;
-                            attrs.insert(a);
-                            break;
-                        }
-                        case 'italic': {
-                            const a = Pango.attr_style_new(Pango.Style.ITALIC);
-                            a.start_index = bStart;
-                            a.end_index = bEnd;
-                            attrs.insert(a);
-                            break;
-                        }
-                        case 'code': {
-                            const a = Pango.attr_family_new('monospace');
-                            a.start_index = bStart;
-                            a.end_index = bEnd;
-                            attrs.insert(a);
-                            break;
-                        }
-                        case 'strike': {
-                            const a = Pango.attr_strikethrough_new(true);
-                            a.start_index = bStart;
-                            a.end_index = bEnd;
-                            attrs.insert(a);
-                            break;
-                        }
-                    }
+            for (const { type, level, start, end } of spans) {
+                switch (type) {
+                    case 'heading':
+                        add(Pango.attr_weight_new(Pango.Weight.BOLD), start, end);
+                        add(this._headingSize(textActor, level), start, end);
+                        break;
+                    case 'bold':
+                        add(Pango.attr_weight_new(Pango.Weight.BOLD), start, end);
+                        break;
+                    case 'italic':
+                        add(Pango.attr_style_new(Pango.Style.ITALIC), start, end);
+                        break;
+                    case 'code':
+                        add(Pango.attr_family_new('monospace'), start, end);
+                        break;
+                    case 'strike':
+                        add(Pango.attr_strikethrough_new(true), start, end);
+                        break;
                 }
+            }
+            // Hide list markers. Nearly transparent: 0 would mean "not set"
+            for (const { byte } of bullets) {
+                add(Pango.attr_foreground_new(0, 0, 0), byte, byte + 1);
+                add(Pango.attr_foreground_alpha_new(1), byte, byte + 1);
             }
 
             textActor.set_attributes(attrs);
+            this._fitHeight(textActor);
+            this._updateBullets(view);
         } catch (e) {
             console.warn(`QuickNotes: Markdown error — ${e}`);
         }
     }
 
-    _buildByteMap(text) {
-        const map = new Array(text.length + 1);
-        let bytePos = 0;
-        for (let i = 0; i < text.length; i++) {
-            map[i] = bytePos;
-            const cp = text.codePointAt(i);
-            if (cp > 0xFFFF) {
-                bytePos += 4;
-                i++;
-                map[i] = bytePos;
-            } else if (cp > 0x7FF) {
-                bytePos += 3;
-            } else if (cp > 0x7F) {
-                bytePos += 2;
-            } else {
-                bytePos += 1;
-            }
+    /** Set the height from the same layout that is painted afterwards. */
+    _fitHeight(textActor) {
+        if (!textActor.mapped || textActor.get_allocation_box().get_width() <= 1) return;
+        const [ok, , y, lineHeight] = textActor.position_to_coords(-1);
+        if (ok) textActor.height = Math.ceil(y + lineHeight);
+    }
+
+    /** Pango applies scale attributes to the whole note, so use real sizes. */
+    _headingSize(textActor, level) {
+        // Not get_font_description(): GJS frees its result and crashes the shell
+        const font = Pango.FontDescription.from_string(textActor.font_name);
+        const size = Math.round(font.get_size() * [1.5, 1.3, 1.15][level - 1]);
+        return font.get_size_is_absolute()
+            ? Pango.attr_size_new_absolute(size) : Pango.attr_size_new(size);
+    }
+
+    /** Place a • over each hidden list marker in the visible part of the note. */
+    _updateBullets(view) {
+        const { textActor, bulletLayer, scroll, bullets } = view;
+        let visible = [];
+        if (bullets.length && textActor.mapped) {
+            const { value, page_size: height } = scroll.vadjustment;
+            // Despite its name, this returns a byte offset
+            const first = textActor.coords_to_position(0, value);
+            const last = textActor.coords_to_position(textActor.width, value + height);
+            visible = bullets.filter(({ byte }) => byte >= first && byte <= last);
         }
-        map[text.length] = bytePos;
-        return map;
+
+        while (bulletLayer.get_n_children() < visible.length)
+            bulletLayer.add_child(new Clutter.Text({ text: '•' }));
+
+        bulletLayer.get_children().forEach((dot, i) => {
+            const [ok, x, y] = i < visible.length
+                ? textActor.position_to_coords(visible[i].char) : [false];
+            dot.visible = ok;
+            if (!ok) return;
+            dot.set_color(textActor.get_color());
+            dot.set_position(x, y);
+        });
     }
 
     // ==========================================
@@ -978,6 +1702,7 @@ export default class QuickNotesExtension extends Extension {
             sel.alpha = 76;
             textActor.set_selection_color(sel);
             textActor.set_selected_text_color(fg);
+            this._updateBullets(textActor._view);
         } catch (e) {
             console.warn(`QuickNotes: Theme colors unavailable — ${e}`);
         }
@@ -987,8 +1712,7 @@ export default class QuickNotesExtension extends Extension {
     //  TASKS VIEW
     // ==========================================
 
-    _buildTasksView(tab) {
-        this._notesTextActor = null;
+    _buildTasksView(tab, view) {
         const content = this._getContent(tab.id, 'tasks');
 
         const scroll = new St.ScrollView({
@@ -1076,7 +1800,7 @@ export default class QuickNotesExtension extends Extension {
             });
 
             // Set focus target to first entry for auto-focus on popup open
-            this._focusTarget = firstEntry;
+            view.focusTarget = firstEntry;
 
             const addBtn = new St.Button({
                 label: '+ Add Task',
@@ -1093,7 +1817,7 @@ export default class QuickNotesExtension extends Extension {
 
         renderTasks();
         scroll.add_child(list);
-        this._contentArea.add_child(scroll);
+        view.actor.add_child(scroll);
     }
 
     // ==========================================

@@ -1,10 +1,10 @@
 {
-  "name": "QuickNotes (Diego)",
-  "uuid": "quicknotes@diego.local",
-  "description": "A quick notes and tasks panel menu for GNOME Shell with markdown formatting and tabs linked to local files. Personal fork of QuickNotes by Jose (josechu). This extension uses the system clipboard for copy, cut and paste operations.",
+  "name": "QuickNotes Markdown",
+  "uuid": "quicknotes@diegomarzaa.github.io",
+  "description": "Quick notes and tasks in the top bar, with live Markdown formatting and tabs linked to local files. It can be detached to float above all windows. Fork of QuickNotes by Jose (josechu). This extension uses the system clipboard for copy, cut and paste operations.",
   "settings-schema": "org.gnome.shell.extensions.quicknotes",
   "shell-version": [
     "46"
   ],
-  "url": "https://gitlab.gnome.org/josechu/quicknotes"
+  "url": "https://github.com/diegomarzaa/quicknotes"
 }

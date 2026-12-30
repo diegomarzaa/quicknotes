@@ -21,5 +21,36 @@
       <description>Incremented on import to trigger extension data reload.</description>
     </key>
 
+    <key name="tab-min-width" type="i">
+      <range min="30" max="300"/>
+      <default>70</default>
+      <summary>Minimum Tab Width</summary>
+      <description>Tabs do not shrink below this width, in logical pixels. When they do not fit, the tab bar scrolls.</description>
+    </key>
+
+    <key name="panel-width" type="i">
+      <default>350</default>
+      <summary>Panel Width</summary>
+      <description>Width of the notes panel, in logical pixels.</description>
+    </key>
+
+    <key name="panel-height" type="i">
+      <default>0</default>
+      <summary>Panel Height</summary>
+      <description>Height of the notes panel, in logical pixels. 0 fits the content.</description>
+    </key>
+
+    <key name="detached" type="b">
+      <default>false</default>
+      <summary>Detached Panel</summary>
+      <description>Whether the panel floats above all windows.</description>
+    </key>
+
+    <key name="detached-position" type="(ii)">
+      <default>(-1, -1)</default>
+      <summary>Detached Panel Position</summary>
+      <description>Last position of the floating panel. Negative if never moved.</description>
+    </key>
+
   </schema>
 </schemalist>

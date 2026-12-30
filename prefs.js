@@ -25,8 +25,10 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
             return [{ id: '1', title: 'Notes', color: '#808080', type: 'text' }];
         };
 
+        let lastSaved = null;
         const saveTabs = (tabs) => {
-            settings.set_string('tab-definitions', JSON.stringify(tabs));
+            lastSaved = JSON.stringify(tabs);
+            settings.set_string('tab-definitions', lastSaved);
         };
 
         const getDataFile = () =>
@@ -94,6 +96,12 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
         });
         settings.bind('enable-tabs', enableRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         generalGroup.add(enableRow);
+
+        const widthRow = Adw.SpinRow.new_with_range(30, 300, 5);
+        widthRow.set_title('Minimum Tab Width');
+        widthRow.set_subtitle('Tabs that do not fit are reached with the mouse wheel');
+        settings.bind('tab-min-width', widthRow, 'value', Gio.SettingsBindFlags.DEFAULT);
+        generalGroup.add(widthRow);
 
         // ══════════════════════════════════════
         //  2. TAB CONFIGURATION (dynamic)
@@ -282,6 +290,11 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
             tabsGroup.visible = settings.get_boolean('enable-tabs');
         });
 
+        // Tabs can also be added, renamed and reordered from the panel
+        settings.connect('changed::tab-definitions', () => {
+            if (settings.get_string('tab-definitions') !== lastSaved) rebuildTabs();
+        });
+
         rebuildTabs();
 
         // ══════════════════════════════════════
@@ -296,10 +309,11 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
 
         const mdRows = [
             ['Headings',        '# H1 · ## H2 · ### H3'],
-            ['Bold',            '**bold text**'],
-            ['Italic',          '*italic text*'],
-            ['Inline code',     '`code`'],
-            ['Strikethrough',   '~~crossed out~~'],
+            ['Bullet list',     '- item'],
+            ['Bold (Ctrl+B)',   '**bold text**'],
+            ['Italic (Ctrl+I)', '*italic text*'],
+            ['Inline code (Ctrl+E)', '`code`'],
+            ['Strikethrough (Ctrl+Shift+X)', '~~crossed out~~'],
         ];
         for (const [title, subtitle] of mdRows) {
             mdGroup.add(new Adw.ActionRow({ title, subtitle }));

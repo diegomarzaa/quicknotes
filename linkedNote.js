@@ -13,7 +13,7 @@ const MAX_BYTES = 64 * 1024;
  * Syncthing, git…) are detected instead of overwritten.
  */
 export class LinkedNote {
-    constructor(path, onStatus) {
+    constructor(path, onStatus, onFileChanged) {
         this.path = path;
         this.text = '';
         this.ready = false;
@@ -28,6 +28,13 @@ export class LinkedNote {
         this._loading = null;
         this._saving = false;
         this._cancellable = null;
+
+        try {
+            this._monitor = this._file.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            this._monitor.connect('changed', () => onFileChanged());
+        } catch (e) {
+            console.warn(`QuickNotes: Cannot watch ${path} — ${e}`);
+        }
     }
 
     get dirty() {
@@ -44,9 +51,15 @@ export class LinkedNote {
 
     async _load() {
         const before = this.text;
+        // The user may type while the file is read: keep that text, and let
+        // the next save detect any conflict.
+        const edited = () => this._saving || this.text !== before;
         try {
-            this._adopt(await this._read());
+            const disk = await this._read();
+            if (edited()) return false;
+            this._adopt(disk);
         } catch (e) {
+            if (edited()) return false;
             this.ready = false;
             this.text = '';
             this._savedText = '';
@@ -85,6 +98,7 @@ export class LinkedNote {
     /** Last save when the extension stops (it also does on screen lock). */
     close() {
         this._onStatus = null;
+        this._monitor?.cancel();
         this._cancellable?.cancel();
         if (!this.dirty) return;
 
