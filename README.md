@@ -1,8 +1,23 @@
-# QuickNotes
+# QuickNotes (Diego's fork)
+
+Personal fork of [QuickNotes](https://gitlab.gnome.org/josechu/quicknotes) by Jose. Changes from the original:
+
+- Note tabs can be linked to a local `.md` or `.txt` file, such as a note in an Obsidian vault.
+- Works on GNOME 46 (the original's current code needs 48 or later).
+
+## Linking a note
+
+Open the settings (gear icon), enable tabs, expand a tab of type *Notes* and use the buttons in **Linked file** to link an existing note, create one, or unlink it.
+
+- The file is read each time the panel opens, and saved half a second after you stop typing and when the panel closes.
+- If another program changed the file while you had unsaved text, nothing is overwritten: the panel asks which version to keep. The other one goes to `~/.local/share/quicknotes/recovered/`.
+- The limit is 64 KB per note, because the editor runs inside GNOME Shell and a large note could freeze the desktop.
+- Text the tab had before linking stays in QuickNotes and comes back if you unlink it.
+- Export does not include the contents of linked files.
 
 A fast, lightweight notes and tasks extension for GNOME Shell.
 
-![GNOME Shell](https://img.shields.io/badge/GNOME_Shell-48%20%7C%2049%20%7C%2050%20%7C%2051-blue?logo=gnome&logoColor=white)
+![GNOME Shell](https://img.shields.io/badge/GNOME_Shell-46-blue?logo=gnome&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPL--2.0--or--later-green)
 
 ## Features
@@ -35,37 +50,26 @@ Text notes render formatting live as you type:
 
 ## Installation
 
-### From extensions.gnome.org (recommended)
-
-1. Visit [QuickNotes on extensions.gnome.org](https://extensions.gnome.org/)
-2. Toggle the switch to install
-
-### Manual installation
-
 ```bash
-# Clone the repository
-git clone https://gitlab.gnome.org/josechu/quicknotes.git
-cd quicknotes
-
-# Install to local extensions directory
-mkdir -p ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
-cp -r extension.js prefs.js metadata.json schemas/ \
-    ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com/
-
-# Compile GSettings schemas
-cd ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
-glib-compile-schemas schemas/
-
-# Log out and back in (required on Wayland), then enable:
-gnome-extensions enable quicknotes@cloudchitect.com
+cd ~/Documents/Github/Professional/quicknotes
+./install.sh
 ```
+
+Then restart GNOME Shell: press **Alt+F2**, type `r` and press Enter (X11), or log out and back in (Wayland).
+
+Run the same two steps after every code change. The script installs into `~/.local/share/gnome-shell/extensions/quicknotes@diego.local` and enables it in place of the original `quicknotes@cloudchitect.com`. Notes and settings are shared with the original, so nothing is lost when switching.
+
+To uninstall: `gnome-extensions uninstall quicknotes@diego.local`. Your notes are kept.
+
+If the icon does not show up: `journalctl --user -b -o cat /usr/bin/gnome-shell | grep -i quicknotes`
 
 ## File Structure
 
 ```
-quicknotes@cloudchitect.com/
+quicknotes@diego.local/
 ├── metadata.json          # Extension metadata (name, uuid, shell versions)
 ├── extension.js           # Main extension logic (panel menu, views, storage)
+├── linkedNote.js          # Reads and saves the files linked to tabs
 ├── prefs.js               # Preferences window (tabs config, import/export)
 └── schemas/
     └── org.gnome.shell.extensions.quicknotes.gschema.xml
@@ -97,7 +101,7 @@ Tab structure (title, type, color) is stored separately in GSettings under the `
 Open preferences via the ⚙️ gear icon in the panel menu, or:
 
 ```bash
-gnome-extensions prefs quicknotes@cloudchitect.com
+gnome-extensions prefs quicknotes@diego.local
 ```
 
 ### Options
@@ -117,28 +121,9 @@ gnome-extensions prefs quicknotes@cloudchitect.com
 | Task list | `Enter` | Create new task below |
 | Task list | `Backspace` (empty task) | Delete task, focus previous |
 
-## Building a Release ZIP
-
-To create a ZIP suitable for uploading to [extensions.gnome.org](https://extensions.gnome.org/upload/):
-
-```bash
-cd ~/.local/share/gnome-shell/extensions/quicknotes@cloudchitect.com
-
-# Make sure schemas are compiled
-glib-compile-schemas schemas/
-
-# Create the ZIP (include only required files)
-zip -r quicknotes@cloudchitect.com.zip \
-    metadata.json extension.js prefs.js \
-    schemas/org.gnome.shell.extensions.quicknotes.gschema.xml \
-    schemas/gschemas.compiled
-```
-
-> **Note:** Do not include `.git/`, `README.md`, `screenshots/`, or other non-essential files in the ZIP.
-
 ## Requirements
 
-- GNOME Shell 48, 49, 50 or 51
+- GNOME Shell 46
 - No additional dependencies
 
 ## License

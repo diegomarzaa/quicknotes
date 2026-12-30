@@ -8,6 +8,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 
+import { LinkedNote } from './linkedNote.js';
+
 export default class QuickNotesExtension extends Extension {
 
     // ==========================================
@@ -22,6 +24,11 @@ export default class QuickNotesExtension extends Extension {
         this._taskFocusTimer = null;
         this._focusTarget = null;
         this._isMutating = false;
+
+        // Notes stored in the user's own files, keyed by tab ID
+        this._linkedNotes = new Map();
+        this._linkedBar = null;
+        this._renderSerial = 0;
 
         // Undo / redo stacks keyed by tab ID
         this._undoStacks = {};
@@ -74,6 +81,10 @@ export default class QuickNotesExtension extends Extension {
         this._indicator?.menu?.disconnectObject(this);
 
         if (this._data) this._saveSync();
+        for (const note of new Set(this._linkedNotes.values())) note.close();
+        this._linkedNotes.clear();
+        this._linkedBar = null;
+        this._renderSerial++;
 
         this._indicator?.destroy();
         this._indicator = null;
@@ -155,9 +166,19 @@ export default class QuickNotesExtension extends Extension {
         if (this._saveTimeout) GLib.source_remove(this._saveTimeout);
         this._saveTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             this._saveAsync();
+            this._saveLinkedNotes();
             this._saveTimeout = null;
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    /** Save now instead of waiting for the typing pause. */
+    _flushSave() {
+        if (!this._saveTimeout) return;
+        GLib.source_remove(this._saveTimeout);
+        this._saveTimeout = null;
+        this._saveAsync();
+        this._saveLinkedNotes();
     }
 
     _saveAsync() {
@@ -199,11 +220,111 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _getContent(tabId, tabType) {
+        // Linked notes expose the same `text` property as internal content
+        if (tabType === 'text' && this._linkedNotes.has(tabId))
+            return this._linkedNotes.get(tabId);
         if (!this._data.content[tabId]) this._data.content[tabId] = {};
         const c = this._data.content[tabId];
         if (tabType === 'text' && c.text === undefined) c.text = '';
         if (tabType === 'tasks' && !Array.isArray(c.tasks)) c.tasks = [];
         return c;
+    }
+
+    // ==========================================
+    //  LINKED NOTES (tabs backed by a file on disk)
+    // ==========================================
+
+    /** Match the open notes to the files set in the tab definitions. */
+    _syncLinkedNotes(tabDefs) {
+        const previous = this._linkedNotes;
+        this._linkedNotes = new Map();
+
+        for (const tab of tabDefs) {
+            const path = tab.type === 'text' ? tab.file : null;
+            if (path) {
+                // Tabs pointing to the same file share one note
+                const note =
+                    [...previous.values(), ...this._linkedNotes.values()]
+                        .find(n => n.path === path) ??
+                    new LinkedNote(path, () => this._refreshLinkedBar());
+                this._linkedNotes.set(tab.id, note);
+            }
+            if (previous.get(tab.id) !== this._linkedNotes.get(tab.id))
+                this._clearUndo(tab.id);
+        }
+
+        const inUse = new Set(this._linkedNotes.values());
+        for (const note of new Set(previous.values()))
+            if (!inUse.has(note)) note.close();
+    }
+
+    _saveLinkedNotes() {
+        for (const note of new Set(this._linkedNotes.values())) note.save();
+    }
+
+    _clearUndo(tabId) {
+        delete this._undoStacks[tabId];
+        delete this._redoStacks[tabId];
+    }
+
+    async _buildLinkedView(tab) {
+        const serial = this._renderSerial;
+        const note = this._linkedNotes.get(tab.id);
+        const changed = await note.load();
+
+        // The tab was switched or the extension disabled meanwhile
+        if (serial !== this._renderSerial) return;
+
+        // Undoing past an external change would silently revert it
+        if (changed) this._clearUndo(tab.id);
+
+        this._linkedBar = new St.BoxLayout({ vertical: true, x_expand: true });
+        this._contentArea.add_child(this._linkedBar);
+        this._refreshLinkedBar();
+
+        if (note.ready) {
+            this._buildTextView(tab);
+            this._scheduleFocus();
+        }
+    }
+
+    /** Show save errors and conflicts above the editor; empty otherwise. */
+    _refreshLinkedBar() {
+        if (!this._linkedBar) return;
+        this._linkedBar.destroy_all_children();
+
+        const note = this._linkedNotes.get(this._activeTab().id);
+        if (!note?.conflict && !note?.error) return;
+
+        const label = new St.Label({
+            text: note.conflict
+                ? 'This note was also changed in another program.'
+                : `${note.path}\n${note.error}`,
+            style: 'color: #e5a50a; padding-bottom: 6px;',
+        });
+        label.clutter_text.line_wrap = true;
+        label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this._linkedBar.add_child(label);
+
+        if (!note.conflict) return;
+        const buttons = new St.BoxLayout({ style: 'padding-bottom: 6px;' });
+        for (const [text, keepMine] of [['Keep mine', true], ['Use the other', false]]) {
+            const btn = new St.Button({
+                label: text,
+                style: `padding: 4px 12px; margin-right: 4px; border-radius: 4px;
+                        background-color: rgba(128,128,128,0.3);`,
+            });
+            btn.connect('clicked', () => {
+                note.resolve(keepMine);
+                if (!keepMine && !note.conflict) {
+                    for (const [id, n] of this._linkedNotes)
+                        if (n === note) this._clearUndo(id);
+                }
+                this._renderUI();
+            });
+            buttons.add_child(btn);
+        }
+        this._linkedBar.add_child(buttons);
     }
 
     // ==========================================
@@ -222,7 +343,7 @@ export default class QuickNotesExtension extends Extension {
         });
 
         this._mainBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            vertical: true,
             style: 'width: 350px; min-height: 250px;',
         });
 
@@ -244,7 +365,7 @@ export default class QuickNotesExtension extends Extension {
         this._headerBar.add_child(gear);
 
         this._contentArea = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            vertical: true,
             x_expand: true, y_expand: true,
         });
 
@@ -276,6 +397,9 @@ export default class QuickNotesExtension extends Extension {
                     this._raiseIMEPopup();
                     await this._loadData();
                     this._renderUI();
+                } else {
+                    // Leave files up to date for other programs right away
+                    this._flushSave();
                 }
             },
             this
@@ -595,11 +719,14 @@ export default class QuickNotesExtension extends Extension {
     _renderUI() {
         this._focusTarget = null;
         this._notesTextActor = null;
+        this._linkedBar = null;
+        this._renderSerial++;
         this._tabBar.destroy_all_children();
         this._contentArea.destroy_all_children();
 
         const useTabs = this._settings.get_boolean('enable-tabs');
         const tabDefs = this._getTabDefs();
+        this._syncLinkedNotes(tabDefs);
         const active = tabDefs.find(t => t.id === this._data.activeTabId) || tabDefs[0];
 
         if (useTabs) {
@@ -630,6 +757,8 @@ export default class QuickNotesExtension extends Extension {
 
         if (active.type === 'tasks')
             this._buildTasksView(active);
+        else if (this._linkedNotes.has(active.id))
+            this._buildLinkedView(active);
         else
             this._buildTextView(active);
 
@@ -668,7 +797,7 @@ export default class QuickNotesExtension extends Extension {
 
         const scroll = new St.ScrollView({ x_expand: true, y_expand: true });
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL, x_expand: true,
+            vertical: true, x_expand: true,
         });
 
         const textActor = new Clutter.Text({
@@ -866,7 +995,7 @@ export default class QuickNotesExtension extends Extension {
             x_expand: true, y_expand: true, style: 'min-height: 180px;',
         });
         const list = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            vertical: true,
         });
 
         const renderTasks = (focusIdx = -1) => {

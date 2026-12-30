@@ -52,6 +52,35 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
                 null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
         };
 
+        /** Pick a note, or create an empty one. Existing files are never emptied. */
+        const chooseNote = (current, create, onChosen) => {
+            const dialog = new Gtk.FileDialog({
+                title: create ? 'Create note' : 'Link note',
+            });
+            if (current)
+                dialog.set_initial_folder(Gio.File.new_for_path(current).get_parent());
+            if (create) dialog.set_initial_name('Note.md');
+            const filter = new Gtk.FileFilter();
+            filter.add_pattern('*.md');
+            filter.add_pattern('*.txt');
+            filter.set_name('Notes (.md, .txt)');
+            dialog.set_default_filter(filter);
+
+            const done = (dlg, result) => {
+                try {
+                    const file = create ? dlg.save_finish(result) : dlg.open_finish(result);
+                    if (create && !file.query_exists(null))
+                        file.create(Gio.FileCreateFlags.NONE, null).close(null);
+                    onChosen(file.get_path());
+                } catch (e) {
+                    if (!e.matches?.(Gtk.DialogError, Gtk.DialogError.DISMISSED))
+                        console.error(`QuickNotes: ${e}`);
+                }
+            };
+            if (create) dialog.save(window, null, done);
+            else dialog.open(window, null, done);
+        };
+
         // ══════════════════════════════════════
         //  1. GENERAL
         // ══════════════════════════════════════
@@ -72,7 +101,7 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
 
         const tabsGroup = new Adw.PreferencesGroup({
             title: 'Tab Configuration',
-            description: 'Set each tab\'s name, type, and accent color. Use arrows to reorder.',
+            description: 'Set each tab\'s name, type, linked file, and accent color. Use arrows to reorder.',
         });
         tabsGroup.visible = settings.get_boolean('enable-tabs');
         page.add(tabsGroup);
@@ -112,9 +141,50 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
                 typeRow.connect('notify::selected', () => {
                     tab.type = typeRow.get_selected() === 1 ? 'tasks' : 'text';
                     expander.set_subtitle(tab.type === 'tasks' ? 'Tasks' : 'Notes');
+                    fileRow.visible = tab.type !== 'tasks';
                     saveTabs(tabs);
                 });
                 expander.add_row(typeRow);
+
+                // ── Linked file ──
+                const fileRow = new Adw.ActionRow({
+                    title: 'Linked file',
+                    subtitle_lines: 2,
+                    use_markup: false,
+                    visible: tab.type !== 'tasks',
+                });
+                const fileButton = (icon_name, tooltip_text, onClick) => {
+                    const btn = new Gtk.Button({
+                        icon_name, tooltip_text, valign: Gtk.Align.CENTER,
+                        css_classes: ['flat'],
+                    });
+                    btn.connect('clicked', onClick);
+                    fileRow.add_suffix(btn);
+                    return btn;
+                };
+                const setLinkedFile = (path) => {
+                    if (path) tab.file = path;
+                    else delete tab.file;
+                    fileRow.set_subtitle(path || 'None: the text is kept inside QuickNotes');
+                    unlinkBtn.visible = Boolean(path);
+                };
+                fileButton('document-open-symbolic', 'Link an existing note', () =>
+                    chooseNote(tab.file, false, (path) => {
+                        setLinkedFile(path);
+                        saveTabs(tabs);
+                    }));
+                fileButton('document-new-symbolic', 'Create a note and link it', () =>
+                    chooseNote(tab.file, true, (path) => {
+                        setLinkedFile(path);
+                        saveTabs(tabs);
+                    }));
+                const unlinkBtn = fileButton('edit-clear-symbolic',
+                    'Unlink (the file is not deleted)', () => {
+                        setLinkedFile(null);
+                        saveTabs(tabs);
+                    });
+                setLinkedFile(tab.file);
+                expander.add_row(fileRow);
 
                 // ── Color ──
                 const colorRow = new Adw.ActionRow({ title: 'Color' });
