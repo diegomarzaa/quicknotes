@@ -27,7 +27,9 @@ export class LinkedNote {
         this._etag = null;
         this._loading = null;
         this._saving = false;
+        this._stale = false; // the file changed while it was being read or saved
         this._cancellable = null;
+        this._onFileChanged = onFileChanged;
 
         try {
             this._monitor = this._file.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
@@ -44,9 +46,20 @@ export class LinkedNote {
     /** Re-read the file. Resolves to true if the text shown changed. */
     load() {
         // Never drop unsaved text: the next save will detect any conflict.
+        if (this._saving || this._loading) this._stale = true;
         if (this.dirty || this._saving) return Promise.resolve(false);
-        this._loading ??= this._load().finally(() => { this._loading = null; });
+        this._loading ??= this._load().finally(() => {
+            this._loading = null;
+            this._recheck();
+        });
         return this._loading;
+    }
+
+    /** Read again if a change was reported while reading or saving. */
+    _recheck() {
+        if (!this._stale) return;
+        this._stale = false;
+        this._onFileChanged?.();
     }
 
     async _load() {
@@ -71,6 +84,7 @@ export class LinkedNote {
     async save() {
         if (this._saving) return;
         this._saving = true;
+        let wrote = false;
         try {
             // Repeat if the user kept typing during the write
             while (this.dirty && !this.conflict) {
@@ -78,6 +92,7 @@ export class LinkedNote {
                 try {
                     this._writingText = text;
                     this._etag = await this._write(text);
+                    wrote = true;
                     this._savedText = text;
                     this._setError(null);
                 } catch (e) {
@@ -92,12 +107,17 @@ export class LinkedNote {
         } finally {
             this._writingText = null;
             this._saving = false;
+            // The file monitor can take seconds to report a change made by
+            // another program right after our own write
+            this._stale ||= wrote;
+            this._recheck();
         }
     }
 
     /** Last save when the extension stops (it also does on screen lock). */
     close() {
         this._onStatus = null;
+        this._onFileChanged = null;
         this._monitor?.cancel();
         this._cancellable?.cancel();
         if (!this.dirty) return;

@@ -9,7 +9,7 @@ out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
 
 gnome-extensions pack --force --out-dir="$out" \
-    --extra-source=linkedNote.js --extra-source=markdown.js \
+    --extra-source=floating.js --extra-source=linkedNote.js --extra-source=markdown.js \
     --extra-source=icons --extra-source=COPYING .
 gnome-extensions install --force "$out/$uuid.shell-extension.zip"
 

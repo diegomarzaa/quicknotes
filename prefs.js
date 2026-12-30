@@ -101,7 +101,16 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
         widthRow.set_title('Minimum Tab Width');
         widthRow.set_subtitle('Tabs that do not fit are reached with the mouse wheel');
         settings.bind('tab-min-width', widthRow, 'value', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('enable-tabs', widthRow, 'visible', Gio.SettingsBindFlags.GET);
         generalGroup.add(widthRow);
+
+        const pinsRow = new Adw.SwitchRow({
+            title: 'Pin Button on Tabs',
+            subtitle: 'Not needed: drag a tab out of the panel to pin it',
+        });
+        settings.bind('show-tab-pins', pinsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('enable-tabs', pinsRow, 'visible', Gio.SettingsBindFlags.GET);
+        generalGroup.add(pinsRow);
 
         // ══════════════════════════════════════
         //  2. TAB CONFIGURATION (dynamic)

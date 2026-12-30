@@ -21,6 +21,12 @@
       <description>Incremented on import to trigger extension data reload.</description>
     </key>
 
+    <key name="show-tab-pins" type="b">
+      <default>false</default>
+      <summary>Pin Button on Tabs</summary>
+      <description>Show a pin button in the active tab. Tabs can always be pinned by dragging them out of the panel.</description>
+    </key>
+
     <key name="tab-min-width" type="i">
       <range min="30" max="300"/>
       <default>70</default>
@@ -50,6 +56,12 @@
       <default>(-1, -1)</default>
       <summary>Detached Panel Position</summary>
       <description>Last position of the floating panel. Negative if never moved.</description>
+    </key>
+
+    <key name="pinned-tabs" type="s">
+      <default>'{}'</default>
+      <summary>Pinned Tabs</summary>
+      <description>JSON object with the position, size and state of the tabs pinned on their own, keyed by tab ID.</description>
     </key>
 
   </schema>
