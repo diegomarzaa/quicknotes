@@ -14,7 +14,6 @@ import {
     closeMenu,
     detectAccentHex,
     getScrollAdjustments,
-    hexToRgba,
     isDarkTheme,
     safeWorkAreaForPoint,
     setScrollChild,
@@ -39,6 +38,7 @@ import {
     startMove,
 } from './lib/floating.js';
 import { LinkedNote, expandPath } from './lib/linkedNote.js';
+import { PanelSurface } from './lib/noteSurface.js';
 import { Storage } from './lib/storage.js';
 import {
     COLOR_PRESETS,
@@ -173,6 +173,9 @@ export default class QuickNotesExtension extends Extension {
             view.dropped = true;
             view.cleanupTimers?.();
         }
+        this._surface?.destroy();
+        this._surface = null;
+        this._shownTab = null;
         for (const pin of this._pins.values()) {
             if (pin.box.get_parent())
                 Main.layoutManager.removeChrome(pin.box);
@@ -285,19 +288,19 @@ export default class QuickNotesExtension extends Extension {
             'changed::hide-in-fullscreen', () => this._retrackChrome(),
             'changed::hide-in-overview', () => this._syncFloatVisibility(),
             'changed::pinned-style', () => this._renderUI(),
+            'changed::style-in-panel', () => this._renderUI(),
             'changed::toggle-shortcut', () => this._rebindShortcut(),
             this);
     }
 
     _onThemeChanged() {
         this._accentHex = detectAccentHex(this._interfaceSettings);
-        this._isDark = isDarkTheme(this._contentArea, this._interfaceSettings);
+        this._isDark = isDarkTheme(null, this._interfaceSettings);
         this._updateDetachedIconStyle();
+        this._updateSurface();
         this._renderPins(this._storage.getTabDefs());
-        for (const [id, view] of this._views) {
-            const pin = this._pins.get(id);
-            view.applyTheme?.(this._contentArea, pin ? pin.surfaceOverride : null);
-        }
+        for (const [id, view] of this._views)
+            view.applyTheme?.(this._contentArea, (this._pins.get(id) ?? this._surface).surfaceOverride);
     }
 
     _bindShortcut() {
@@ -382,6 +385,18 @@ export default class QuickNotesExtension extends Extension {
         if (VALID_PINNED_STYLES.includes(tab?.style)) return tab.style;
         const global = this._settings.get_string('pinned-style');
         return VALID_PINNED_STYLES.includes(global) ? global : 'subtle';
+    }
+
+    /** Give the panel the style of a tab (the active one by default). */
+    _updateSurface(tab = this._shownTab, { color = tab?.color, style = null, fontScale = null } = {}) {
+        this._shownTab = tab;
+        this._surface.update({
+            color: color || '',
+            styleMode: tab && this._settings.get_boolean('style-in-panel')
+                ? style ?? this._effectiveTabStyle(tab) : 'subtle',
+            fontScale: fontScale ?? this._effectiveTabFontScale(tab),
+            isDark: this._isDark,
+        });
     }
 
     _applyOpacityAll() {
@@ -690,6 +705,13 @@ export default class QuickNotesExtension extends Extension {
             y_expand: true,
         });
         this._root.add_child(this._mainBox);
+        this._surface = new PanelSurface(this, {
+            root: this._root,
+            mainBox: this._mainBox,
+            header: this._headerBar,
+            content: this._contentArea,
+        });
+        this._surface.setContainer(this._indicator.menu.box);
         makeResizable(this, this._indicator.menu.box, this._root, false,
             (side, event) => this._startResize(side, event));
         this._applyPanelSize();
@@ -1184,6 +1206,7 @@ export default class QuickNotesExtension extends Extension {
 
         this._floatBox = createFloat('quicknotes-float', (event) => this._moveFloat(event), this);
         this._floatBox.add_child(this._root);
+        this._surface.setContainer(this._floatBox);
         makeResizable(this, this._floatBox, this._root, true,
             (side, event) => this._startResize(side, event));
         this._floatBox.connect('captured-event', (_a, event) => {
@@ -1204,7 +1227,8 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _moveFloat(event) {
-        startMove(this, this._floatBox, event, () => this._saveFloatPosition());
+        startMove(this, this._floatBox, event, () => this._saveFloatPosition(),
+            () => this._surface.refreshGlass());
     }
 
     _saveFloatPosition() {
@@ -1216,6 +1240,7 @@ export default class QuickNotesExtension extends Extension {
     _attach() {
         if (!this._floatBox) return;
         this._drag?.end();
+        this._surface.setContainer(this._indicator.menu.box);
         this._floatBox.remove_child(this._root);
         if (this._floatBox.get_parent())
             Main.layoutManager.removeChrome(this._floatBox);
@@ -1963,7 +1988,16 @@ export default class QuickNotesExtension extends Extension {
 
         const applyPinLive = () => {
             const pin = this._pins.get(tab.id);
-            if (!pin) return;
+            if (!pin) {
+                if (this._shownTab?.id !== tab.id) return;
+                this._updateSurface(tab, {
+                    color: liveColor,
+                    style: liveStyle ?? globalStyle,
+                    fontScale: liveFontScale,
+                });
+                this._views.get(tab.id)?.applyTheme?.(this._contentArea, this._surface.surfaceOverride);
+                return;
+            }
             pin.update(tab.title, {
                 color: liveColor,
                 styleMode: liveStyle ?? globalStyle,
@@ -1986,11 +2020,8 @@ export default class QuickNotesExtension extends Extension {
 
             const previewColor = (hex) => {
                 liveColor = hex || '';
-                const bg = liveColor ? hexToRgba(liveColor, 0.08) : 'transparent';
                 applyPinLive();
                 this._tabBar.get_children().find(c => c._tabId === tab.id)?._previewColor?.(liveColor);
-                if (!isPinned && this._storage.data.activeTabId === tab.id)
-                    this._contentArea.set_style(`background-color: ${bg};`);
             };
             const commitColor = (color) => {
                 liveColor = color || '';
@@ -2036,7 +2067,7 @@ export default class QuickNotesExtension extends Extension {
                         liveFontScale = previewScale;
                         const effective = previewScale ?? this._settings.get_int('font-scale');
                         this._views.get(tab.id)?.applyFontScale?.(effective);
-                        this._pins.get(tab.id)?.setFontScale?.(effective);
+                        (this._pins.get(tab.id) ?? this._surface).setFontScale(effective);
                     },
                     (nextScale) => {
                         liveFontScale = nextScale;
@@ -2200,8 +2231,7 @@ export default class QuickNotesExtension extends Extension {
             this._tabBar.destroy_all_children();
         }
 
-        const tint = active?.color ? hexToRgba(active.color, 0.08) : 'transparent';
-        this._contentArea.set_style(`background-color: ${tint};`);
+        this._updateSurface(active ?? null);
 
         // Drop stale views for removed/changed tabs
         for (const [id, view] of [...this._views]) {
@@ -2362,9 +2392,10 @@ export default class QuickNotesExtension extends Extension {
         for (const [id, other] of this._views)
             other.actor.visible = other === view || this._pins.has(id);
         this._view = view;
+        this._surface.attachView(view);
         if (view) {
             if (tab && !this._pins.has(tab.id))
-                view.applyTheme?.(this._contentArea, null);
+                view.applyTheme?.(this._contentArea, this._surface.surfaceOverride);
             this._refreshView(tab, view);
         }
     }
@@ -2381,7 +2412,10 @@ export default class QuickNotesExtension extends Extension {
         if (!view) return;
         this._pins.get(id)?.detachView();
         this._views.delete(id);
-        if (this._view === view) this._view = null;
+        if (this._view === view) {
+            this._surface.detachView();
+            this._view = null;
+        }
         view.dropped = true;
         view.cleanupTimers?.();
         view.actor.destroy();

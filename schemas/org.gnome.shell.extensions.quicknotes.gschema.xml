@@ -129,6 +129,12 @@
       <description>Visual style for pinned notes: subtle (no bright top bar), default (colored top accent bar), vivid (full-color card), postit (realistic paper sticky note), glass (Liquid Glass refraction), notebook (ruled paper), outline (minimal HUD frame), or terminal (dark monospace console).</description>
     </key>
 
+    <key name="style-in-panel" type="b">
+      <default>true</default>
+      <summary>Use Style in Panel</summary>
+      <description>Give the whole panel the note style of its active tab, not only pinned notes.</description>
+    </key>
+
     <key name="default-tab-color" type="s">
       <default>'auto'</default>
       <summary>Default Tab Color</summary>

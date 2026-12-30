@@ -4,13 +4,15 @@ Quick notes and tasks in the GNOME top bar, with live Markdown formatting, local
 
 This is a fork of [QuickNotes](https://gitlab.gnome.org/josechu/quicknotes) by Jose (josechu).
 
-![The panel open with Post-it, Notebook, and Glass pinned notes on the desktop](images/pinned.png)
+![Writing a note, pinning a tab, changing its style, color and opacity, dropping a file from Files, checking a task, floating the panel and dragging the notes back into it](images/demo.gif)
 
 ## Features
 
 ### Notes and tasks
 
-![A local Markdown note in the panel](images/panel.png) ![A task list in the panel](images/tasks.png)
+![Typing Markdown with live formatting while the note scrolls along](images/write.gif)
+
+![A task list in the panel](images/tasks.png)
 
 - **Live Markdown:** headings (`#`–`######`), bullet lists, interactive checkboxes (`- [ ]` / `- [x]`), bold, italic, inline code, fenced code blocks, strikethrough, `==highlight==`, `> blockquotes`, horizontal rules, YAML frontmatter dimming, and `Ctrl+Click` links (`https://`, `[label](url)`, and Obsidian `[[WikiLinks]]`). Syntax markers are subtly dimmed while the underlying plain Markdown is preserved.
 - **Task lists:** check off tasks in place, reorder with `Alt+Up`/`Alt+Down`, navigate with `Up`/`Down`, clear completed items, or link a Tasks tab directly to a local `.md` file (syncs `- [ ]` / `- [x]` lines while keeping surrounding content intact).
@@ -27,14 +29,14 @@ This is a fork of [QuickNotes](https://gitlab.gnome.org/josechu/quicknotes) by J
 - Drag a tab sideways to reorder it, double-click to rename, and scroll with the mouse wheel when tabs overflow.
 - **Drag and drop files & folders:** drop any local text/Markdown note, folder, binary file, web URL, or multiple items from Files/Nautilus or your browser onto a pinned note or the open panel. Open beside as a pinned note, link/replace the current tab, insert clickable Markdown links (`Ctrl+Click` to open), add as a panel tab, create a new note inside a dropped folder, or set a default action in Preferences (**Don't ask again**, hold `Shift` to always prompt).
 
-![Choosing an action when dropping a Markdown file onto a pinned note](images/drop-menu.png)
+![Dragging a Markdown file from Files onto a pinned note and opening it beside as another pinned note](images/drop-file.gif)
 
 - **Native light & dark theme** via `stylesheet.css`, automatic accent color detection (GNOME 47+ `accent-color` and Ubuntu Yaru variants), WCAG tab contrast, top bar position (`left`/`center`/`right`), optional **global shortcut**, **middle-click** on the top bar icon to toggle floating notes, and automatic hiding in fullscreen and Activities Overview.
 - **Native file picker:** uses the `org.freedesktop.portal.FileChooser` D-Bus portal (no `zenity` needed).
 
 ### Pin one tab & styles
 
-![All 8 pinned note styles: Subtle, Accent, Vivid, Post-it, Glass, Notebook, HUD, and Terminal](images/styles.png)
+![Switching the panel through all 8 note styles from the context menu](images/styles.gif)
 
 - **Drag a tab out of the panel** to float it above all windows (or enable **Pin Button on Tabs** in Settings).
 - Move a pinned note by its compact top header strip or **`Alt+Drag` anywhere on the note**, double-click the header to rename it in place, and resize from any border or corner with native window cursors.
@@ -47,6 +49,7 @@ This is a fork of [QuickNotes](https://gitlab.gnome.org/josechu/quicknotes) by J
   - `Notebook` — cream ruled paper aligned to real `Pango.Layout` text baselines and task rows, scrolling 1:1 with your content, plus a vertical margin rule in the tab color.
   - `HUD` — minimal translucent frame with a crisp 1.5 px border.
   - `Terminal` — dark monospace console theme.
+- **Styles in the panel too:** the panel takes the style of its active tab, both in the menu and floating. Turn off **Use Style in Panel** in Settings to keep styles for pinned notes only.
 - **Live customization:** every tab can override the global style, color, opacity, and text size right from its context menu without leaving the desktop.
 
 ![Live customization of style, color, and opacity from a pinned note menu](images/customize.gif)
@@ -140,7 +143,8 @@ Internal notes are stored in `~/.local/share/quicknotes/data.json`.
 | `lib/fileDrop.js` | External drag-and-drop monitor (`Meta.Dnd` + `Meta.Selection`), URI classification, and link helpers |
 | `lib/dropShield.js` | X11 helper process that lets GTK 4 apps such as Files drop onto notes |
 | `lib/storage.js` | `data.json`, GSettings tab/pin persistence, and orphan cleanup |
-| `lib/floating.js` | Floating boxes, Alt+Drag, snapping, resizing, pinned note styles, and scroll-synced Notebook rules |
+| `lib/floating.js` | Floating boxes and pinned notes: Alt+Drag, snapping and resizing |
+| `lib/noteSurface.js` | Note styles (paper, glass, ruled lines and ink) shared by pinned notes and the panel |
 | `lib/liquidGlass.js` | Native live `Shell.BlurEffect(BACKGROUND)` backdrop with scoped clipped-redraw control |
 | `lib/editorView.js` | Markdown editor, bullets, checkboxes, links, search, zoom, sections |
 | `lib/tasksView.js` | Tasks checklist view (internal or linked `.md` file) |

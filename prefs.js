@@ -307,6 +307,13 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
         });
         appearanceGroup.add(stylePicker.row);
 
+        const panelStyleRow = new Adw.SwitchRow({
+            title: 'Use Style in Panel',
+            subtitle: 'The panel takes the note style of its active tab',
+        });
+        settings.bind('style-in-panel', panelStyleRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        appearanceGroup.add(panelStyleRow);
+
         let syncingDefaultColor = false;
         const defaultColorRow = new Adw.ActionRow({ title: 'Default Tab Color' });
         const noDefDot = makeColorDot('');
@@ -959,6 +966,7 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
                             panelHeight: settings.get_int('panel-height'),
                             recentColors: settings.get_strv('recent-colors'),
                             pinnedStyle: settings.get_string('pinned-style'),
+                            styleInPanel: settings.get_boolean('style-in-panel'),
                             defaultTabColor: settings.get_string('default-tab-color'),
                             dropFileAction: settings.get_string('drop-file-action'),
                         },
@@ -1036,6 +1044,8 @@ export default class QuickNotesPreferences extends ExtensionPreferences {
                         } else if (typeof s.subtlePinnedNotes === 'boolean') {
                             settings.set_string('pinned-style', s.subtlePinnedNotes ? 'subtle' : 'default');
                         }
+                        if (typeof s.styleInPanel === 'boolean')
+                            settings.set_boolean('style-in-panel', s.styleInPanel);
                         if (typeof s.defaultTabColor === 'string' &&
                             (s.defaultTabColor === 'auto' || s.defaultTabColor === 'none' || /^#[0-9a-f]{6}$/i.test(s.defaultTabColor))) {
                             settings.set_string('default-tab-color', s.defaultTabColor === 'auto' || s.defaultTabColor === 'none'

@@ -325,7 +325,11 @@
     padding: 0 6px 0 2px;
 }
 
-.quicknotes-task-entry {
+.quicknotes-task-entry,
+.quicknotes-task-entry:hover,
+.quicknotes-task-entry:focus {
+    color: inherit;
+    caret-color: inherit;
     background: transparent;
     border: none;
     box-shadow: none;
