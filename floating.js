@@ -39,6 +39,12 @@ export function createFloat(style, onPress) {
         return Clutter.EVENT_PROPAGATE;
     });
     box.connect('button-press-event', (_a, event) => {
+        // Since GNOME 49 buttons let this event through
+        let actor = global.stage.get_event_actor(event);
+        while (actor && actor !== box && !(actor instanceof St.Button))
+            actor = actor.get_parent();
+        if (actor instanceof St.Button) return Clutter.EVENT_PROPAGATE;
+
         onPress(event);
         return Clutter.EVENT_STOP;
     });
@@ -151,6 +157,7 @@ export function makeResizable(ext, actor, root, canUseTop, onResize) {
     });
     // Closed or destroyed under the pointer
     actor.connect('notify::mapped', () => setCursor(null));
+    actor.connect('destroy', () => setCursor(null));
 }
 
 /** The floating box of a single pinned tab. */
