@@ -29,7 +29,7 @@
 
     <key name="tab-min-width" type="i">
       <range min="30" max="300"/>
-      <default>70</default>
+      <default>90</default>
       <summary>Minimum Tab Width</summary>
       <description>Tabs do not shrink below this width, in logical pixels. When they do not fit, the tab bar scrolls.</description>
     </key>
@@ -62,6 +62,90 @@
       <default>'{}'</default>
       <summary>Pinned Tabs</summary>
       <description>JSON object with the position, size and state of the tabs pinned on their own, keyed by tab ID.</description>
+    </key>
+
+    <key name="font-scale" type="i">
+      <range min="70" max="200"/>
+      <default>100</default>
+      <summary>Text Size</summary>
+      <description>Editor text size as a percentage (70–200). Also adjustable with Ctrl+Wheel, Ctrl++, Ctrl+- and Ctrl+0.</description>
+    </key>
+
+    <key name="pinned-opacity" type="i">
+      <range min="0" max="100"/>
+      <default>96</default>
+      <summary>Floating Opacity</summary>
+      <description>Opacity percentage (0–100) for floating panel and pinned notes.</description>
+    </key>
+
+    <key name="panel-position" type="s">
+      <choices>
+        <choice value="left"/>
+        <choice value="center"/>
+        <choice value="right"/>
+      </choices>
+      <default>'right'</default>
+      <summary>Panel Position</summary>
+      <description>Which area of the top bar hosts the QuickNotes button.</description>
+    </key>
+
+    <key name="hide-in-fullscreen" type="b">
+      <default>true</default>
+      <summary>Hide Floating Notes in Fullscreen</summary>
+      <description>Automatically hide floating and pinned notes when a window is fullscreen on the same monitor.</description>
+    </key>
+
+    <key name="hide-in-overview" type="b">
+      <default>true</default>
+      <summary>Hide Floating Notes in Overview</summary>
+      <description>Automatically hide floating and pinned notes while the Activities Overview is open.</description>
+    </key>
+
+    <key name="toggle-shortcut" type="as">
+      <default>[]</default>
+      <summary>Toggle Shortcut</summary>
+      <description>Global keyboard shortcut to open or focus QuickNotes.</description>
+    </key>
+
+    <key name="recent-colors" type="as">
+      <default>[]</default>
+      <summary>Recent Custom Colors</summary>
+      <description>Recently chosen custom hex colors for quick reuse in the tab menu.</description>
+    </key>
+
+    <key name="pinned-style" type="s">
+      <choices>
+        <choice value="subtle"/>
+        <choice value="default"/>
+        <choice value="vivid"/>
+        <choice value="postit"/>
+        <choice value="glass"/>
+        <choice value="notebook"/>
+        <choice value="outline"/>
+        <choice value="terminal"/>
+      </choices>
+      <default>'subtle'</default>
+      <summary>Pinned Note Style</summary>
+      <description>Visual style for pinned notes: subtle (no bright top bar), default (colored top accent bar), vivid (full-color card), postit (realistic paper sticky note), glass (Liquid Glass refraction), notebook (ruled paper), outline (minimal HUD frame), or terminal (dark monospace console).</description>
+    </key>
+
+    <key name="default-tab-color" type="s">
+      <default>'auto'</default>
+      <summary>Default Tab Color</summary>
+      <description>Default color for newly created tabs: auto (cycle palette), none (no color), or a #rrggbb hex color.</description>
+    </key>
+
+    <key name="drop-file-action" type="s">
+      <choices>
+        <choice value="ask"/>
+        <choice value="beside"/>
+        <choice value="replace"/>
+        <choice value="insert-link"/>
+        <choice value="new-tab"/>
+      </choices>
+      <default>'ask'</default>
+      <summary>File Drop Action</summary>
+      <description>Action when dropping a file or folder onto a pinned note or panel: 'ask', 'beside', 'replace', 'insert-link', or 'new-tab'.</description>
     </key>
 
   </schema>

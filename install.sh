@@ -9,8 +9,10 @@ out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
 
 gnome-extensions pack --force --out-dir="$out" \
-    --extra-source=floating.js --extra-source=linkedNote.js --extra-source=markdown.js \
-    --extra-source=icons --extra-source=COPYING .
+    --extra-source=lib \
+    --extra-source=icons \
+    --extra-source=stylesheet.css \
+    --extra-source=COPYING .
 gnome-extensions install --force "$out/$uuid.shell-extension.zip"
 
 # `gnome-extensions enable` rejects extensions the running shell has not seen yet
@@ -23,4 +25,4 @@ print([i for i in items if i not in (uuid, original)] + [uuid])
 PY
 )"
 
-echo "Installed. Restart GNOME Shell: Alt+F2, type r, Enter."
+echo "Installed. Restart GNOME Shell: Alt+F2, type r, Enter (or log out/in on Wayland)."

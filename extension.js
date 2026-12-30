@@ -2,19 +2,58 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
 
-import { PinnedNote, createFloat, dragBoxFrom, makeResizable, placeFloat, startMove } from './floating.js';
-import { LinkedNote } from './linkedNote.js';
-import { MarkdownParser } from './markdown.js';
+import {
+    closeMenu,
+    detectAccentHex,
+    getScrollAdjustments,
+    hexToRgba,
+    isDarkTheme,
+    safeWorkAreaForPoint,
+    setScrollChild,
+    verticalBox,
+} from './lib/compat.js';
+import { buildEditorView, cursorPos, setCaret } from './lib/editorView.js';
+import { PortalFileChooser } from './lib/fileChooser.js';
+import {
+    FileDropMonitor,
+    VALID_DROP_ACTIONS,
+    createUniqueNoteInFolder,
+    formatFilePaths,
+    formatMarkdownLinks,
+    listNotesInFolder,
+} from './lib/fileDrop.js';
+import {
+    PinnedNote,
+    createFloat,
+    dragBoxFrom,
+    makeResizable,
+    placeFloat,
+    startMove,
+} from './lib/floating.js';
+import { LinkedNote, expandPath } from './lib/linkedNote.js';
+import { Storage } from './lib/storage.js';
+import {
+    COLOR_PRESETS,
+    TAB_COLORS,
+    buildAddView,
+    buildPinnedChip,
+    buildRenameEntry,
+    buildTabButton,
+    showPopupOverlay,
+} from './lib/tabBar.js';
+import { buildTasksView } from './lib/tasksView.js';
 
 const MIN_WIDTH = 250;
 const MIN_HEIGHT = 150;
-const TAB_COLORS = ['#3584e4', '#2ec27e', '#e66100', '#9141ac', '#c64600', '#e01b24'];
+const VALID_PINNED_STYLES = ['subtle', 'default', 'vivid', 'postit', 'glass', 'notebook', 'outline', 'terminal'];
 
 export default class QuickNotesExtension extends Extension {
 
@@ -24,124 +63,139 @@ export default class QuickNotesExtension extends Extension {
 
     enable() {
         this._settings = this.getSettings();
-        this._saveTimeout = null;
-        this._focusTimer = null;
-        this._themeTimer = null;
-        this._taskFocusTimer = null;
-        this._isMutating = false;
+        this._interfaceSettings = null;
+        try {
+            this._interfaceSettings = new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' });
+        } catch (_) {
+            // Optional fallback
+        }
 
-        // Notes stored in the user's own files, keyed by tab ID
+        this._storage = new Storage(this._settings);
+        this._chooser = new PortalFileChooser();
+        this._isMutating = false;
+        this._hiddenFloats = false;
+        this._inOverview = Boolean(Main.overview.visible);
+        this._keybindingActive = false;
+
         this._linkedNotes = new Map();
         this._changedNotes = new Set();
 
-        // Panel interaction
         this._laters = new Set();
+        this._focusTimer = null;
+        this._fontScaleSaveTimer = null;
+        this._pendingFontScales = new Map();
         this._drag = null;
         this._floatBox = null;
+        this._contextMenu = null;
         this._lastPress = 0;
         this._lastTabClick = null;
         this._renamingTab = null;
         this._renameEntry = null;
         this._adding = false;
-        this._chooser = null;
 
-        // Undo / redo stacks keyed by tab ID
         this._undoStacks = {};
         this._redoStacks = {};
-        this._undoTimer = null;
 
-        // Tab contents are built once and then shown or hidden
         this._views = new Map();
         this._view = null;
         this._addView = null;
         this._shownTabId = null;
+        this._lastTabStructureKey = null;
 
-        // Tabs pinned on their own, keyed by tab ID. The size and position of
-        // each one are remembered after unpinning it.
         this._pins = new Map();
         this._dropTab = null;
         this._clickWatch = null;
-        this._pinData = this._loadPinData();
+
+        this._accentHex = detectAccentHex(this._interfaceSettings);
+        this._isDark = isDarkTheme(null, this._interfaceSettings);
+
         this.pinGicon = Gio.FileIcon.new(
             this.dir.get_child('icons').get_child('quicknotes-pin-symbolic.svg'));
 
-        this._setupStorage();
-        this._data = { activeTabId: '1', content: {} };
         this._buildPanel();
+        this._attachIndicator();
+        this._connectGlobalSignals();
+        this._bindShortcut();
         this._renderUI();
         this._reloadData();
-        Main.layoutManager.connectObject('monitors-changed', () => {
-            for (const box of [this._floatBox, ...[...this._pins.values()].map(p => p.box)])
-                if (box) placeFloat(box, ...box.get_position());
-        }, this);
 
-        global.stage.connectObject('notify::key-focus', () => this._watchFocus(), this);
+        if (this._settings.get_boolean('detached'))
+            this._detach();
 
-        Main.panel.addToStatusArea(this.uuid, this._indicator);
-
-        // Also runs after unlocking the screen, which restarts extensions
-        if (this._settings.get_boolean('detached')) this._detach();
+        this._fileDrop = new FileDropMonitor({
+            findTarget: (x, y) => this._findDropTarget(x, y),
+            onHoverChange: (target, items) => this._onDropHover(target, items),
+            onDrop: (target, items, x, y, shiftHeld) =>
+                this._handleExternalDrop(target, items, x, y, shiftHeld),
+        });
     }
 
     disable() {
+        // Synchronous cleanup required by GNOME Shell 51
+        this._fileDrop?.destroy();
+        this._fileDrop = null;
+        this._contextMenu?.close();
+        this._contextMenu = null;
         this._drag?.end();
-        this._chooser?.force_exit();
+        this._chooser?.cancel();
         this._chooser = null;
+
+        this._unbindShortcut();
+
         for (const id of this._laters) GLib.source_remove(id);
         this._laters.clear();
-        this._renameEntry = null;
-        this._renamingTab = null;
-
-        // Remove all tracked main-loop sources
-        if (this._saveTimeout) {
-            GLib.source_remove(this._saveTimeout);
-            this._saveTimeout = null;
-        }
-        if (this._undoTimer) {
-            GLib.source_remove(this._undoTimer);
-            this._undoTimer = null;
-        }
         if (this._focusTimer) {
             GLib.source_remove(this._focusTimer);
             this._focusTimer = null;
         }
-        if (this._themeTimer) {
-            GLib.source_remove(this._themeTimer);
-            this._themeTimer = null;
-        }
-        if (this._taskFocusTimer) {
-            GLib.source_remove(this._taskFocusTimer);
-            this._taskFocusTimer = null;
-        }
 
-        // Disconnect all signals registered via connectObject
+        this._flushFontScaleSaves();
+        this._storage?.cancelTimer();
         this._settings?.disconnectObject(this);
+        this._interfaceSettings?.disconnectObject(this);
         this._indicator?.menu?.disconnectObject(this);
         Main.layoutManager.disconnectObject(this);
+        Main.overview.disconnectObject(this);
         global.stage.disconnectObject(this);
+        St.ThemeContext.get_for_stage(global.stage).disconnectObject(this);
         this._stopWatchingClicks();
 
-        if (this._data) this._saveSync();
+        if (this._storage?.data) this._storage.saveSync();
         for (const note of new Set(this._linkedNotes.values())) note.close();
         this._linkedNotes.clear();
 
-        for (const view of this._views.values()) view.dropped = true;
-        for (const pin of this._pins.values()) pin.destroy();
+        for (const view of this._views.values()) {
+            view.dropped = true;
+            view.cleanupTimers?.();
+        }
+        for (const pin of this._pins.values()) {
+            if (pin.box.get_parent())
+                Main.layoutManager.removeChrome(pin.box);
+            pin.destroy();
+        }
         this._pins.clear();
-        this._floatBox?.destroy();
-        this._floatBox = null;
+
+        if (this._floatBox) {
+            if (this._floatBox.get_parent())
+                Main.layoutManager.removeChrome(this._floatBox);
+            this._floatBox.destroy();
+            this._floatBox = null;
+        }
+
         this._indicator?.destroy();
         this._indicator = null;
         this._views = null;
         this._view = null;
         this._addView = null;
+        this._renameEntry = null;
+        this._renamingTab = null;
+        this._storage = null;
         this._settings = null;
-        this._data = null;
+        this._interfaceSettings = null;
         this._undoStacks = null;
         this._redoStacks = null;
     }
 
-    /** Run something later, unless the extension stops first. */
     _later(callback, ms = 0) {
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._laters.delete(id);
@@ -151,163 +205,284 @@ export default class QuickNotesExtension extends Extension {
         this._laters.add(id);
     }
 
+    _queueSave() {
+        this._storage?.queueSave(() => this._saveLinkedNotes());
+    }
 
-
-    // ==========================================
-    //  STORAGE & DATA
-    // ==========================================
-
-    _setupStorage() {
-        const dir = Gio.File.new_for_path(
-            `${GLib.get_user_data_dir()}/quicknotes`);
-        if (!dir.query_exists(null))
-            dir.make_directory_with_parents(null);
-        this._saveFile = dir.get_child('data.json');
+    _flushSave() {
+        this._storage?.flushSave(() => this._saveLinkedNotes());
     }
 
     async _reloadData() {
-        await this._loadData();
+        await this._storage.load();
         if (!this._settings) return;
         for (const id of [...this._views.keys()]) this._dropView(id);
         this._renderUI();
     }
 
-    _loadData() {
-        return new Promise((resolve) => {
-            if (!this._saveFile.query_exists(null)) {
-                this._data = { activeTabId: '1', content: {} };
-                resolve();
-                return;
-            }
-
-            this._saveFile.load_contents_async(null, (file, res) => {
-                try {
-                    const [ok, raw] = file.load_contents_finish(res);
-                    if (ok) {
-                        let parsed = JSON.parse(new TextDecoder().decode(raw));
-                        parsed = this._migrate(parsed);
-                        if (this._validate(parsed)) {
-                            this._data = parsed;
-                            resolve();
-                            return;
-                        }
-                    }
-                } catch (e) {
-                    console.error(`QuickNotes: Load failed — ${e}`);
-                }
-                this._data = { activeTabId: '1', content: {} };
-                resolve();
-            });
-        });
+    _getContent(tabId, tabType) {
+        if (this._linkedNotes.has(tabId))
+            return this._linkedNotes.get(tabId);
+        return this._storage.getInternalContent(tabId, tabType);
     }
 
-    _migrate(data) {
-        // If there's no tabs array, nothing to migrate
-        if (!Array.isArray(data?.tabs)) return data;
-        // If a separate content object already exists (macOS cross-platform format),
-        // skip migration — the data is already in the correct shape
-        if (data.content && typeof data.content === 'object' && Object.keys(data.content).length > 0)
-            return data;
-        // Legacy format: content was embedded inside each tab definition
-        const migrated = { activeTabId: data.activeTabId || '1', content: {} };
-        for (const tab of data.tabs) {
-            if (tab.type === 'text')
-                migrated.content[tab.id] = { text: tab.content || '' };
-            else if (tab.type === 'tasks')
-                migrated.content[tab.id] = { tasks: Array.isArray(tab.tasks) ? tab.tasks : [] };
+    // ==========================================
+    //  GLOBAL SIGNALS, SHORTCUT, THEME, OVERVIEW
+    // ==========================================
+
+    _connectGlobalSignals() {
+        Main.layoutManager.connectObject('monitors-changed', () => {
+            for (const box of this._floatingBoxes())
+                placeFloat(box, ...box.get_position());
+        }, this);
+
+        Main.overview.connectObject(
+            'showing', () => {
+                this._inOverview = true;
+                this._syncFloatVisibility();
+            },
+            'hidden', () => {
+                this._inOverview = false;
+                this._syncFloatVisibility();
+            },
+            this);
+
+        global.stage.connectObject('notify::key-focus', () => this._watchFocus(), this);
+
+        St.ThemeContext.get_for_stage(global.stage).connectObject(
+            'changed', () => this._onThemeChanged(), this);
+
+        if (this._interfaceSettings) {
+            const schema = this._interfaceSettings.settings_schema;
+            const args = ['changed::gtk-theme', () => this._onThemeChanged()];
+            if (schema?.has_key('color-scheme'))
+                args.push('changed::color-scheme', () => this._onThemeChanged());
+            if (schema?.has_key('accent-color'))
+                args.push('changed::accent-color', () => this._onThemeChanged());
+            this._interfaceSettings.connectObject(...args, this);
         }
-        return migrated;
+
+        this._settings.connectObject(
+            'changed::enable-tabs', () => this._renderUI(),
+            'changed::tab-definitions', () => this._renderUI(),
+            'changed::tab-min-width', () => {
+                this._lastTabStructureKey = null;
+                this._renderUI();
+            },
+            'changed::show-tab-pins', () => {
+                this._lastTabStructureKey = null;
+                this._renderUI();
+            },
+            'changed::data-version', () => this._reloadData(),
+            'changed::font-scale', () => this._applyFontScaleAll(),
+            'changed::pinned-opacity', () => this._applyOpacityAll(),
+            'changed::panel-position', () => this._repositionIndicator(),
+            'changed::hide-in-fullscreen', () => this._retrackChrome(),
+            'changed::hide-in-overview', () => this._syncFloatVisibility(),
+            'changed::pinned-style', () => this._renderUI(),
+            'changed::toggle-shortcut', () => this._rebindShortcut(),
+            this);
     }
 
-    _validate(data) {
-        return data && typeof data === 'object' && typeof data.content === 'object';
+    _onThemeChanged() {
+        this._accentHex = detectAccentHex(this._interfaceSettings);
+        this._isDark = isDarkTheme(this._contentArea, this._interfaceSettings);
+        this._updateDetachedIconStyle();
+        this._renderPins(this._storage.getTabDefs());
+        for (const [id, view] of this._views) {
+            const pin = this._pins.get(id);
+            view.applyTheme?.(this._contentArea, pin ? pin.surfaceOverride : null);
+        }
     }
 
-    _queueSave() {
-        if (this._saveTimeout) GLib.source_remove(this._saveTimeout);
-        this._saveTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-            this._saveAsync();
-            this._saveLinkedNotes();
-            this._saveTimeout = null;
+    _bindShortcut() {
+        const accel = this._settings.get_strv('toggle-shortcut');
+        if (!accel.length || !accel[0]) return;
+        try {
+            Main.wm.addKeybinding(
+                'toggle-shortcut',
+                this._settings,
+                Meta.KeyBindingFlags.NONE,
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+                () => this._toggleFromShortcut());
+            this._keybindingActive = true;
+        } catch (e) {
+            console.warn(`QuickNotes: Could not bind shortcut — ${e}`);
+        }
+    }
+
+    _unbindShortcut() {
+        if (!this._keybindingActive) return;
+        try {
+            Main.wm.removeKeybinding('toggle-shortcut');
+        } catch (_) {
+            // Already removed
+        }
+        this._keybindingActive = false;
+    }
+
+    _rebindShortcut() {
+        this._unbindShortcut();
+        this._bindShortcut();
+    }
+
+    _toggleFromShortcut() {
+        if (this._hiddenFloats) {
+            this._hiddenFloats = false;
+            this._syncFloatVisibility();
+            this._updateIndicatorDim();
+        }
+        if (this._floatBox) {
+            this._floatBox.show();
+            this._lastPress = GLib.get_monotonic_time();
+            if (this._floatBox.get_parent())
+                this._floatBox.get_parent().set_child_below_sibling(this._floatBox, global.top_window_group);
+            this._scheduleFocus();
+            return;
+        }
+        if (this._indicator.menu.isOpen)
+            closeMenu(this._indicator.menu);
+        else
+            this._indicator.menu.open();
+    }
+
+    _floatingBoxes() {
+        return [this._floatBox, ...[...this._pins.values()].map(p => p.box)].filter(Boolean);
+    }
+
+    _syncFloatVisibility() {
+        const hideOverview = this._settings.get_boolean('hide-in-overview') && this._inOverview;
+        const visible = !this._hiddenFloats && !hideOverview;
+        for (const box of this._floatingBoxes())
+            box.visible = visible;
+    }
+
+    _retrackChrome() {
+        const trackFullscreen = this._settings.get_boolean('hide-in-fullscreen');
+        for (const box of this._floatingBoxes()) {
+            if (!box.get_parent()) continue;
+            Main.layoutManager.removeChrome(box);
+            Main.layoutManager.addChrome(box, { trackFullscreen });
+        }
+        this._syncFloatVisibility();
+    }
+
+    _effectiveTabOpacity(tab) {
+        return typeof tab?.opacity === 'number'
+            ? Math.max(0, Math.min(100, tab.opacity))
+            : this._settings.get_int('pinned-opacity');
+    }
+
+    _effectiveTabStyle(tab) {
+        if (VALID_PINNED_STYLES.includes(tab?.style)) return tab.style;
+        const global = this._settings.get_string('pinned-style');
+        return VALID_PINNED_STYLES.includes(global) ? global : 'subtle';
+    }
+
+    _applyOpacityAll() {
+        const globalPct = this._settings.get_int('pinned-opacity');
+        const alpha = Math.round(Math.max(0, Math.min(100, globalPct)) * 2.55);
+        if (this._floatBox) this._floatBox.opacity = alpha;
+        const defs = this._storage.getTabDefs();
+        for (const [id, pin] of this._pins) {
+            const tab = defs.find(t => t.id === id);
+            pin.setOpacityPercent(this._effectiveTabOpacity(tab));
+        }
+    }
+
+    _effectiveTabFontScale(tab) {
+        return typeof tab?.fontScale === 'number'
+            ? Math.max(70, Math.min(200, Math.round(tab.fontScale)))
+            : this._settings.get_int('font-scale');
+    }
+
+    _flushFontScaleSaves() {
+        if (this._fontScaleSaveTimer) {
+            GLib.source_remove(this._fontScaleSaveTimer);
+            this._fontScaleSaveTimer = null;
+        }
+        if (!this._pendingFontScales?.size || !this._storage) return;
+        const defs = this._storage.getTabDefs();
+        let changed = false;
+        for (const [id, scale] of this._pendingFontScales) {
+            const def = defs.find(t => t.id === id);
+            if (!def) continue;
+            if (scale === null) {
+                if ('fontScale' in def) {
+                    delete def.fontScale;
+                    changed = true;
+                }
+            } else if (def.fontScale !== scale) {
+                def.fontScale = scale;
+                changed = true;
+            }
+        }
+        this._pendingFontScales.clear();
+        if (changed) this._storage.saveTabDefs(defs);
+    }
+
+    _applyFontScaleAll() {
+        const defs = this._storage.getTabDefs();
+        for (const [id, view] of this._views) {
+            const tab = defs.find(t => t.id === id);
+            view.applyFontScale?.(this._effectiveTabFontScale(tab));
+        }
+    }
+
+    _adjustTabFontScale(tabId, delta) {
+        const tab = this._storage.getTabDefs().find(t => t.id === tabId);
+        const pending = this._pendingFontScales.get(tabId);
+        const current = typeof pending === 'number'
+            ? pending
+            : this._effectiveTabFontScale(tab);
+        const next = Math.max(70, Math.min(200, current + delta));
+        if (next === current) return;
+        this._views.get(tabId)?.applyFontScale?.(next);
+        this._pins.get(tabId)?.setFontScale?.(next);
+        this._pendingFontScales.set(tabId, next);
+        if (this._fontScaleSaveTimer) GLib.source_remove(this._fontScaleSaveTimer);
+        this._fontScaleSaveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            this._fontScaleSaveTimer = null;
+            this._flushFontScaleSaves();
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    /** Save now instead of waiting for the typing pause. */
-    _flushSave() {
-        if (!this._saveTimeout) return;
-        GLib.source_remove(this._saveTimeout);
-        this._saveTimeout = null;
-        this._saveAsync();
-        this._saveLinkedNotes();
-    }
-
-    _saveAsync() {
-        try {
-            const bytes = new TextEncoder().encode(JSON.stringify(this._data));
-            this._saveFile.replace_contents_async(
-                bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null,
-                (file, res) => {
-                    try { file.replace_contents_finish(res); }
-                    catch (e) { console.error(`QuickNotes: Async save — ${e}`); }
-                });
-        } catch (e) {
-            console.error(`QuickNotes: Save error — ${e}`);
+    _resetTabFontScale(tabId) {
+        this._pendingFontScales.delete(tabId);
+        if (this._fontScaleSaveTimer) {
+            GLib.source_remove(this._fontScaleSaveTimer);
+            this._fontScaleSaveTimer = null;
+        }
+        if (this._pendingFontScales.size)
+            this._flushFontScaleSaves();
+        const tab = this._storage.getTabDefs().find(t => t.id === tabId);
+        if (typeof tab?.fontScale === 'number') {
+            this._updateTabDef(tabId, (def) => { delete def.fontScale; });
+        } else {
+            this._settings.set_int('font-scale', 100);
         }
     }
 
-    _saveSync() {
-        try {
-            const bytes = new TextEncoder().encode(JSON.stringify(this._data));
-            this._saveFile.replace_contents(
-                bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
-        } catch (e) {
-            console.error(`QuickNotes: Sync save — ${e}`);
-        }
+    _updateIndicatorDim() {
+        if (!this._indicatorIcon) return;
+        if (this._hiddenFloats)
+            this._indicatorIcon.add_style_class_name('quicknotes-indicator-dim');
+        else
+            this._indicatorIcon.remove_style_class_name('quicknotes-indicator-dim');
     }
 
     // ==========================================
-    //  TAB DEFINITIONS (from GSettings)
+    //  LINKED NOTES (local files for Notes & Tasks)
     // ==========================================
 
-    _getTabDefs() {
-        try {
-            const defs = JSON.parse(this._settings.get_string('tab-definitions'));
-            if (Array.isArray(defs) && defs.length) return defs;
-        } catch (e) {
-            console.error(`QuickNotes: Bad tab-definitions — ${e}`);
-        }
-        return [{ id: '1', title: 'Notes', color: '#808080', type: 'text' }];
-    }
-
-    _saveTabDefs(defs) {
-        this._settings.set_string('tab-definitions', JSON.stringify(defs));
-    }
-
-    _getContent(tabId, tabType) {
-        // Linked notes expose the same `text` property as internal content
-        if (tabType === 'text' && this._linkedNotes.has(tabId))
-            return this._linkedNotes.get(tabId);
-        if (!this._data.content[tabId]) this._data.content[tabId] = {};
-        const c = this._data.content[tabId];
-        if (tabType === 'text' && c.text === undefined) c.text = '';
-        if (tabType === 'tasks' && !Array.isArray(c.tasks)) c.tasks = [];
-        return c;
-    }
-
-    // ==========================================
-    //  LINKED NOTES (tabs backed by a file on disk)
-    // ==========================================
-
-    /** Match the open notes to the files set in the tab definitions. */
     _syncLinkedNotes(tabDefs) {
         const previous = this._linkedNotes;
         this._linkedNotes = new Map();
 
         for (const tab of tabDefs) {
-            const path = tab.type === 'text' ? tab.file : null;
+            const path = tab.file || null;
             if (path) {
-                // Tabs pointing to the same file share one note
                 const note =
                     [...previous.values(), ...this._linkedNotes.values()]
                         .find(n => n.path === path) ??
@@ -325,18 +500,16 @@ export default class QuickNotesExtension extends Extension {
 
     _openNote(path) {
         const note = new LinkedNote(path, () => this._refreshLinkedBars(note), () => {
-            // Programs often touch a file several times per save
             if (this._changedNotes.has(note)) return;
             this._changedNotes.add(note);
             this._later(() => {
                 this._changedNotes.delete(note);
                 this._reloadNote(note);
-            }, 300);
+            }, 250);
         });
         return note;
     }
 
-    /** Show changes made by other programs. Notes not read yet can wait. */
     async _reloadNote(note) {
         if (!note.ready && !note.error) return;
         const changed = await note.load();
@@ -344,14 +517,18 @@ export default class QuickNotesExtension extends Extension {
 
         let dropped = false;
         for (const id of ids) {
-            // Undoing past an external change would silently revert it
             if (changed) this._clearUndo(id);
             const view = this._views.get(id);
             if (!view) continue;
-            if (Boolean(view.textActor) !== note.ready) {
+            const hasContent = Boolean(view.textActor || view.refreshTasks);
+            if (hasContent !== note.ready) {
                 this._dropView(id);
                 dropped = true;
-            } else if (view.textActor) this._setViewText(view, note.text);
+            } else if (view.textActor) {
+                view.setText(note.text, true);
+            } else if (view.refreshTasks && changed) {
+                view.refreshTasks();
+            }
         }
 
         if (dropped) this._renderUI(false);
@@ -377,7 +554,6 @@ export default class QuickNotesExtension extends Extension {
             if (view.note === note) this._refreshLinkedBar(view);
     }
 
-    /** Show save errors and conflicts above the editor; empty otherwise. */
     _refreshLinkedBar({ bar, note }) {
         if (!bar) return;
         bar.destroy_all_children();
@@ -387,19 +563,18 @@ export default class QuickNotesExtension extends Extension {
             text: note.conflict
                 ? 'This note was also changed in another program.'
                 : `${note.path}\n${note.error}`,
-            style: 'color: #e5a50a; padding-bottom: 6px;',
+            style_class: 'quicknotes-linked-warning',
         });
         label.clutter_text.line_wrap = true;
         label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         bar.add_child(label);
 
         if (!note.conflict) return;
-        const buttons = new St.BoxLayout({ style: 'padding-bottom: 6px;' });
+        const buttons = new St.BoxLayout({ style: 'padding-bottom: 4px;' });
         for (const [text, keepMine] of [['Keep mine', true], ['Use the other', false]]) {
             const btn = new St.Button({
                 label: text,
-                style: `padding: 4px 12px; margin-right: 4px; border-radius: 4px;
-                        background-color: rgba(128,128,128,0.3);`,
+                style_class: 'quicknotes-linked-btn',
             });
             btn.connect('clicked', () => {
                 note.resolve(keepMine);
@@ -415,38 +590,41 @@ export default class QuickNotesExtension extends Extension {
     }
 
     // ==========================================
-    //  PANEL SKELETON (built once)
+    //  PANEL SKELETON
     // ==========================================
 
     _buildPanel() {
         this._indicator = new PanelMenu.Button(0.5, 'QuickNotes', false);
-        this._indicator.add_child(new St.Icon({
+        this._indicatorIcon = new St.Icon({
             icon_name: 'document-edit-symbolic',
             style_class: 'system-status-icon',
-        }));
+        });
+        this._indicator.add_child(this._indicatorIcon);
 
-        // The theme lightens hovered menu items, which here is the whole panel
         this._menuItem = new PopupMenu.PopupBaseMenuItem({
             reactive: true, can_focus: false, activate: false, hover: false,
         });
         this._menuItem.set_style('background-color: transparent;');
 
-        this._mainBox = new St.BoxLayout({
-            vertical: true, x_expand: true, y_expand: true,
+        this._mainBox = verticalBox({
+            style_class: 'quicknotes-panel',
+            x_expand: true,
+            y_expand: true,
         });
 
-        this._headerBar = new St.BoxLayout({ x_expand: true, style: 'padding-bottom: 6px;' });
-        this._tabBar = new St.BoxLayout();
+        this._headerBar = new St.BoxLayout({
+            style_class: 'quicknotes-header',
+            x_expand: true,
+        });
+        this._tabBar = new St.BoxLayout({ style_class: 'quicknotes-tabbar' });
 
-        // Tabs that do not fit are reached with the mouse wheel
         const tabScroll = this._tabScroll = new St.ScrollView({
             x_expand: true,
             hscrollbar_policy: St.PolicyType.EXTERNAL,
             vscrollbar_policy: St.PolicyType.NEVER,
         });
-        tabScroll.add_child(this._tabBar);
+        setScrollChild(tabScroll, this._tabBar);
         tabScroll.connect('scroll-event', (_a, event) => {
-            // X11 sends each wheel step twice, the second one emulated
             if (event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED)
                 return Clutter.EVENT_STOP;
             const steps = {
@@ -457,46 +635,54 @@ export default class QuickNotesExtension extends Extension {
             const step = direction === Clutter.ScrollDirection.SMOOTH
                 ? event.get_scroll_delta().reduce((a, b) => a + b, 0)
                 : steps[direction] ?? 0;
-            tabScroll.hadjustment.value += step * 40;
+            const { h } = getScrollAdjustments(tabScroll);
+            if (h) h.value += step * 40;
             return Clutter.EVENT_STOP;
         });
 
-        const headerButton = (gicon, onClick, icon_size = 14) => {
+        const headerButton = (gicon, accessibleName, onClick, iconSize = 14) => {
             const icon = new St.Icon({
-                gicon, icon_size, style: 'color: #aaa;', y_align: Clutter.ActorAlign.CENTER,
+                gicon, icon_size: iconSize, y_align: Clutter.ActorAlign.CENTER,
             });
-            const btn = new St.Button({ child: icon, style: 'padding: 4px 3px;' });
+            const btn = new St.Button({
+                style_class: 'quicknotes-header-btn',
+                accessible_name: accessibleName,
+                child: icon,
+            });
             btn.connect('clicked', onClick);
             dragBoxFrom(btn, () => Boolean(this._floatBox), (event) => this._moveFloat(event));
             this._headerBar.add_child(btn);
-            return icon;
+            return btn;
         };
 
         this._headerBar.add_child(tabScroll);
-        headerButton(new Gio.ThemedIcon({ name: 'list-add-symbolic' }), () => {
+        headerButton(new Gio.ThemedIcon({ name: 'list-add-symbolic' }), 'Add tab', () => {
             this._adding = !this._adding;
             this._renderUI();
         });
-        // Deferred: both move the button that is being clicked
-        this._pinIcon = headerButton(this.pinGicon, () => this._later(() => {
-            if (this._floatBox) this._attach();
-            else this._detach();
-        }), 16);
-        headerButton(new Gio.ThemedIcon({ name: 'emblem-system-symbolic' }), () => {
-            this._indicator.menu.close();
+        this._pinBtn = headerButton(this.pinGicon, 'Float panel above all windows',
+            () => this._later(() => {
+                if (this._floatBox) this._attach();
+                else this._detach();
+            }), 16);
+        headerButton(new Gio.ThemedIcon({ name: 'emblem-system-symbolic' }), 'Preferences', () => {
+            closeMenu(this._indicator.menu);
             this.openPreferences();
         });
 
-        this._contentArea = new St.BoxLayout({
-            vertical: true,
-            x_expand: true, y_expand: true,
+        this._contentArea = verticalBox({
+            style_class: 'quicknotes-content',
+            x_expand: true,
+            y_expand: true,
         });
 
         this._mainBox.add_child(this._headerBar);
         this._mainBox.add_child(this._contentArea);
 
         this._root = new St.Widget({
-            layout_manager: new Clutter.BinLayout(), x_expand: true, y_expand: true,
+            layout_manager: new Clutter.BinLayout(),
+            x_expand: true,
+            y_expand: true,
         });
         this._root.add_child(this._mainBox);
         makeResizable(this, this._indicator.menu.box, this._root, false,
@@ -506,55 +692,104 @@ export default class QuickNotesExtension extends Extension {
         this._menuItem.add_child(this._root);
         this._indicator.menu.addMenuItem(this._menuItem);
 
-        // While detached the menu is empty, so the icon brings the panel back
-        this._indicator.connect('button-press-event', () => {
+        // Middle-click toggles floating notes visibility; left-click while detached re-attaches
+        this._indicator.connect('button-press-event', (_a, event) => {
+            if (event.get_button() === 2) {
+                if (this._floatingBoxes().length > 0) {
+                    this._hiddenFloats = !this._hiddenFloats;
+                    this._syncFloatVisibility();
+                    this._updateIndicatorDim();
+                }
+                return Clutter.EVENT_STOP;
+            }
             if (!this._floatBox) return Clutter.EVENT_PROPAGATE;
             this._later(() => this._attach());
             return Clutter.EVENT_STOP;
         });
 
-        // Clipboard: intercept Ctrl+C/V/X/A/Z in capture phase
-        // before the popup menu system swallows them (for Tasks St.Entry)
+        // Panel-wide shortcuts (tab switching, clipboard/undo for task entries, Escape)
         this._mainBox.connect('captured-event', (_actor, event) => {
             if (event.type() !== Clutter.EventType.KEY_PRESS)
                 return Clutter.EVENT_PROPAGATE;
-            return this._handleClipboard(event);
+            return this._handleGlobalPanelKey(event);
         });
 
-        this._settings.connectObject(
-            'changed::enable-tabs', () => this._renderUI(),
-            'changed::tab-definitions', () => this._renderUI(),
-            'changed::tab-min-width', () => this._renderUI(),
-            'changed::show-tab-pins', () => this._renderUI(),
-            'changed::data-version', () => this._reloadData(),
-            this
-        );
         this._indicator.menu.connectObject(
             'open-state-changed', (_m, open) => {
                 if (open) {
                     this._raiseIMEPopup();
                     this._renderUI();
-                    // Shown at once; files are checked in the background
                     for (const note of new Set(this._linkedNotes.values()))
                         this._reloadNote(note);
                 } else {
+                    this._contextMenu?.close();
                     this._renamingTab = null;
                     this._adding = false;
-                    // Leave files up to date for other programs right away
                     this._flushSave();
                 }
-            },
-            this
-        );
+            }, this);
+    }
+
+    _attachIndicator() {
+        const pos = this._settings.get_string('panel-position') || 'right';
+        Main.panel.addToStatusArea(this.uuid, this._indicator, 0, pos);
+    }
+
+    _repositionIndicator() {
+        const pos = this._settings.get_string('panel-position') || 'right';
+        const container = this._indicator.container;
+        container?.get_parent()?.remove_child(container);
+        const box = pos === 'left' ? Main.panel._leftBox
+            : pos === 'center' ? Main.panel._centerBox
+            : Main.panel._rightBox;
+        box.insert_child_at_index(container, 0);
+    }
+
+    _handleGlobalPanelKey(event) {
+        const state = event.get_state();
+        const ctrl = Boolean(state & Clutter.ModifierType.CONTROL_MASK);
+        const alt = Boolean(state & Clutter.ModifierType.MOD1_MASK);
+        const shift = Boolean(state & Clutter.ModifierType.SHIFT_MASK);
+        const sym = event.get_key_symbol();
+
+        // Ctrl+Tab / Ctrl+Shift+Tab switches visible tabs
+        if (ctrl && (sym === Clutter.KEY_Tab || sym === Clutter.KEY_ISO_Left_Tab)) {
+            this._cycleTab(shift || sym === Clutter.KEY_ISO_Left_Tab ? -1 : 1);
+            return Clutter.EVENT_STOP;
+        }
+        // Alt+1..9 jumps directly to a tab
+        if (alt && !ctrl && sym >= Clutter.KEY_1 && sym <= Clutter.KEY_9) {
+            const idx = sym - Clutter.KEY_1;
+            const inPanel = this._storage.getTabDefs().filter(t => !this._storage.pinData[t.id]?.pinned);
+            if (inPanel[idx]) {
+                this._activateTab(inPanel[idx].id);
+                return Clutter.EVENT_STOP;
+            }
+        }
+        if (ctrl)
+            return this._handleClipboard(event);
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _cycleTab(dir) {
+        const inPanel = this._storage.getTabDefs().filter(t => !this._storage.pinData[t.id]?.pinned);
+        if (inPanel.length < 2) return;
+        const idx = inPanel.findIndex(t => t.id === this._storage.data.activeTabId);
+        const next = inPanel[(idx + dir + inPanel.length) % inPanel.length];
+        this._activateTab(next.id);
+    }
+
+    _activateTab(tabId) {
+        this._adding = false;
+        this._storage.data.activeTabId = tabId;
+        this._queueSave();
+        this._renderUI();
     }
 
     // ==========================================
-    //  IME CANDIDATE POPUP Z-ORDER FIX
+    //  IME CANDIDATE POPUP Z-ORDER
     // ==========================================
 
-    /**
-     * Locate the IBus/Fcitx candidate popup actor inside uiGroup, if present.
-     */
     _findIMECandidatePopup() {
         for (const child of Main.layoutManager.uiGroup.get_children()) {
             if (child instanceof St.Widget &&
@@ -564,20 +799,11 @@ export default class QuickNotesExtension extends Extension {
         return null;
     }
 
-    /** Return true when the IME candidate popup is currently visible on screen. */
     _isIMEPopupVisible() {
         const popup = this._findIMECandidatePopup();
         return Boolean(popup && popup.visible);
     }
 
-    /**
-     * Raise IBus/Fcitx candidate popup above our panel menu popup.
-     *
-     * When a PanelMenu popup opens, its BoxPointer is raised above earlier
-     * Main.layoutManager.uiGroup siblings. Any pre-existing IBus candidate
-     * popup (style class 'candidate-popup-boxpointer') ends up below it,
-     * making CJK input method candidate words obscured by the input box.
-     */
     _raiseIMEPopup() {
         const popup = this._findIMECandidatePopup();
         const uiGroup = Main.layoutManager.uiGroup;
@@ -586,55 +812,28 @@ export default class QuickNotesExtension extends Extension {
     }
 
     // ==========================================
-    //  CLIPBOARD & UNDO (Ctrl+C/V/X/A/Z)
+    //  CLIPBOARD, FORMATTING & UNDO/REDO
     // ==========================================
 
-    /**
-     * Resolve the focused actor → underlying Clutter.Text.
-     */
     _getFocusedClutterText() {
         const focused = global.stage.get_key_focus();
         if (!focused) return null;
-
-        // Tasks tab: St.Entry has a .clutter_text accessor
-        if (focused instanceof St.Entry)
-            return focused.clutter_text;
-
-        if (focused instanceof Clutter.Text)
-            return focused;
-
+        if (focused instanceof St.Entry) return focused.clutter_text;
+        if (focused instanceof Clutter.Text) return focused;
         return null;
-    }
-
-    /** Character of the text at a point of the screen. */
-    _charAt(ct, stageX, stageY) {
-        const [, x, y] = ct.transform_stage_point(stageX, stageY);
-        // Despite its name, this returns a byte offset
-        const byte = ct.coords_to_position(x, y);
-        const bytes = new TextEncoder().encode(ct.get_text());
-        return [...new TextDecoder().decode(bytes.slice(0, byte))].length;
-    }
-
-    /** Normalise cursor position: -1 means "end of text". */
-    _cursorPos(ct) {
-        const pos = ct.get_cursor_position();
-        // Clutter counts characters, JavaScript counts UTF-16 units (emoji: 2)
-        return pos < 0 ? [...ct.get_text()].length : pos;
     }
 
     _handleClipboard(event) {
         const state = event.get_state();
-        const ctrl = state & Clutter.ModifierType.CONTROL_MASK;
-        if (!ctrl) return Clutter.EVENT_PROPAGATE;
-
-        // The entry for renaming tabs handles its own shortcuts
-        if (this._renameEntry) return Clutter.EVENT_PROPAGATE;
+        if (!(state & Clutter.ModifierType.CONTROL_MASK)) return Clutter.EVENT_PROPAGATE;
+        if (this._renameEntry || [...this._pins.values()].some(p => p.isRenaming))
+            return Clutter.EVENT_PROPAGATE;
 
         const ct = this._getFocusedClutterText();
         if (!ct) return Clutter.EVENT_PROPAGATE;
 
         const sym = event.get_key_symbol();
-        const shift = state & Clutter.ModifierType.SHIFT_MASK;
+        const shift = Boolean(state & Clutter.ModifierType.SHIFT_MASK);
 
         if (ct._view) {
             const marks = {
@@ -651,23 +850,22 @@ export default class QuickNotesExtension extends Extension {
             case Clutter.KEY_c:
             case Clutter.KEY_C:
                 return this._clipCopy(ct);
-
             case Clutter.KEY_x:
             case Clutter.KEY_X:
                 return this._clipCut(ct);
-
             case Clutter.KEY_v:
             case Clutter.KEY_V:
                 return this._clipPaste(ct);
-
             case Clutter.KEY_a:
             case Clutter.KEY_A:
-                return this._clipSelectAll(ct);
-
+                ct.set_selection(0, -1);
+                return Clutter.EVENT_STOP;
             case Clutter.KEY_z:
             case Clutter.KEY_Z:
                 return shift ? this._redo() : this._undo();
-
+            case Clutter.KEY_y:
+            case Clutter.KEY_Y:
+                return this._redo();
             default:
                 return Clutter.EVENT_PROPAGATE;
         }
@@ -676,8 +874,7 @@ export default class QuickNotesExtension extends Extension {
     _clipCopy(ct) {
         const sel = ct.get_selection();
         if (sel)
-            St.Clipboard.get_default().set_text(
-                St.ClipboardType.CLIPBOARD, sel);
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, sel);
         return Clutter.EVENT_STOP;
     }
 
@@ -685,12 +882,11 @@ export default class QuickNotesExtension extends Extension {
         const sel = ct.get_selection();
         if (sel) {
             this._pushUndo();
-            St.Clipboard.get_default().set_text(
-                St.ClipboardType.CLIPBOARD, sel);
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, sel);
             this._isMutating = true;
             ct.delete_selection();
             this._isMutating = false;
-            this._syncAfterMutation();
+            this._syncAfterFocusedMutation(ct);
         }
         return Clutter.EVENT_STOP;
     }
@@ -698,34 +894,27 @@ export default class QuickNotesExtension extends Extension {
     _clipPaste(ct) {
         St.Clipboard.get_default().get_text(
             St.ClipboardType.CLIPBOARD, (_cb, text) => {
-                // Guard: actor may have been destroyed while async
                 if (!text || !ct.get_parent()) return;
-
                 this._pushUndo();
                 this._isMutating = true;
-
                 ct.delete_selection();
                 const chars = [...ct.get_text()];
-                const pos = this._cursorPos(ct);
-                ct.set_text(
-                    chars.slice(0, pos).join('') + text + chars.slice(pos).join(''));
-                ct.set_cursor_position(pos + [...text].length);
-
+                const pos = cursorPos(ct);
+                ct.set_text(chars.slice(0, pos).join('') + text + chars.slice(pos).join(''));
+                setCaret(ct, pos + [...text].length);
                 this._isMutating = false;
-                this._syncAfterMutation();
+                this._syncAfterFocusedMutation(ct);
             });
         return Clutter.EVENT_STOP;
     }
 
-    /** Add or remove a Markdown mark around the selection or the cursor. */
     _toggleMark(ct, mark) {
         const chars = [...ct.get_text()];
-        const cursor = this._cursorPos(ct);
+        const cursor = cursorPos(ct);
         const bound = ct.get_selection_bound();
         const other = bound < 0 ? chars.length : bound;
         let [start, end] = [Math.min(cursor, other), Math.max(cursor, other)];
 
-        // Marks next to spaces are not valid Markdown
         while (start < end && /\s/.test(chars[start])) start++;
         while (end > start && /\s/.test(chars[end - 1])) end--;
 
@@ -738,17 +927,13 @@ export default class QuickNotesExtension extends Extension {
             }
             return count;
         };
-        // '*' is italic, '**' bold and '***' both
         const has = (count) => mark === '*' ? count % 2 === 1 : count >= n;
 
-        if (has(run(start, 1, end)) && has(run(end - 1, -1, start - 1)) &&
-            end - start > 2 * n) {
-            // The marks are inside the selection
+        if (has(run(start, 1, end)) && has(run(end - 1, -1, start - 1)) && end - start > 2 * n) {
             chars.splice(end - n, n);
             chars.splice(start, n);
             end -= 2 * n;
         } else if (has(run(start - 1, -1, -1)) && has(run(end, 1, chars.length))) {
-            // The marks are around the selection
             chars.splice(end, n);
             chars.splice(start - n, n);
             start -= n;
@@ -763,33 +948,32 @@ export default class QuickNotesExtension extends Extension {
         this._pushUndo();
         this._isMutating = true;
         ct.set_text(chars.join(''));
-        ct.set_selection(end, start); // the first one is the cursor
+        ct.set_selection(end, start);
         this._isMutating = false;
-        this._syncAfterMutation();
+        this._syncAfterFocusedMutation(ct);
         return Clutter.EVENT_STOP;
     }
 
-    _clipSelectAll(ct) {
-        ct.set_selection(0, (ct.get_text() || '').length);
-        return Clutter.EVENT_STOP;
+    _syncAfterFocusedMutation(ct) {
+        if (ct._view?.syncAfterMutation) {
+            ct._view.syncAfterMutation();
+            return;
+        }
+        this._queueSave();
     }
 
-    // ==========================================
-    //  UNDO / REDO
-    // ==========================================
-
-    /** The tab being edited: a pinned one, or the active one in the panel. */
     _activeTab() {
-        const tabs = this._getTabDefs();
+        const tabs = this._storage.getTabDefs();
         const focus = global.stage.get_key_focus();
         const id = [...this._views].find(
-            ([, view]) => focus && view.actor.contains(focus))?.[0] ?? this._data.activeTabId;
+            ([, view]) => focus && view.actor.contains(focus))?.[0] ?? this._storage.data.activeTabId;
         return tabs.find(t => t.id === id) || tabs[0];
     }
 
-    /** Capture current state and push onto the undo stack. */
     _pushUndo(tab = this._activeTab()) {
+        if (!tab) return;
         const id = tab.id;
+        const view = this._views.get(id);
         const content = this._getContent(id, tab.type);
 
         if (!this._undoStacks[id]) this._undoStacks[id] = [];
@@ -797,148 +981,109 @@ export default class QuickNotesExtension extends Extension {
 
         let snapshot;
         if (tab.type === 'tasks') {
-            snapshot = { type: 'tasks', tasks: content.tasks.map(t => t) };
+            const tasks = view?.getTasks ? view.getTasks() : (content.tasks ?? []);
+            snapshot = { type: 'tasks', tasks: [...tasks] };
         } else {
-            const ct = this._getFocusedClutterText();
-            const cursor = ct ? this._cursorPos(ct) : 0;
-            snapshot = { type: 'text', text: content.text, cursor };
+            const ct = view?.textActor ?? this._getFocusedClutterText();
+            const cursor = ct ? cursorPos(ct) : 0;
+            snapshot = { type: 'text', text: content.text ?? '', cursor };
         }
 
-        // Avoid duplicate consecutive snapshots
         if (stack.length) {
             const prev = stack[stack.length - 1];
-            if (prev.type === 'text' && snapshot.type === 'text'
-                && prev.text === snapshot.text) return;
-            if (prev.type === 'tasks' && snapshot.type === 'tasks'
-                && JSON.stringify(prev.tasks) ===
-                   JSON.stringify(snapshot.tasks)) return;
+            if (prev.type === 'text' && snapshot.type === 'text' && prev.text === snapshot.text)
+                return;
+            if (prev.type === 'tasks' && snapshot.type === 'tasks' &&
+                JSON.stringify(prev.tasks) === JSON.stringify(snapshot.tasks))
+                return;
         }
 
         stack.push(snapshot);
         if (stack.length > 50) stack.shift();
 
-        // Any new change clears the redo stack
         if (!this._redoStacks[id]) this._redoStacks[id] = [];
         this._redoStacks[id].length = 0;
     }
 
-    /**
-     * Call before storing typed text: keeps the state previous to each burst
-     * of typing, which ends after a brief pause (300 ms).
-     */
-    _captureTyping() {
-        if (this._undoTimer) GLib.source_remove(this._undoTimer);
-        else this._pushUndo();
-        this._undoTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
-            this._undoTimer = null;
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
     _undo() {
         const tab = this._activeTab();
-        const id = tab.id;
-        const stack = this._undoStacks[id];
-        if (!stack || !stack.length) return Clutter.EVENT_STOP;
-
-        // Save current state to redo before restoring
-        const content = this._getContent(id, tab.type);
-        if (!this._redoStacks[id]) this._redoStacks[id] = [];
-
-        if (tab.type === 'tasks') {
-            this._redoStacks[id].push({
-                type: 'tasks', tasks: content.tasks.map(t => t),
-            });
-        } else {
-            const ct = this._getFocusedClutterText();
-            this._redoStacks[id].push({
-                type: 'text', text: content.text,
-                cursor: ct ? this._cursorPos(ct) : 0,
-            });
-        }
-
-        this._restoreSnapshot(tab, content, stack.pop());
+        if (!tab) return Clutter.EVENT_STOP;
+        const stack = this._undoStacks[tab.id];
+        if (!stack?.length) return Clutter.EVENT_STOP;
+        if (!this._redoStacks[tab.id]) this._redoStacks[tab.id] = [];
+        this._redoStacks[tab.id].push(this._makeSnapshot(tab));
+        this._restoreSnapshot(tab, stack.pop());
         return Clutter.EVENT_STOP;
     }
 
     _redo() {
         const tab = this._activeTab();
-        const id = tab.id;
-        const rStack = this._redoStacks[id];
-        if (!rStack || !rStack.length) return Clutter.EVENT_STOP;
-
-        // Save current state to undo before restoring
-        const content = this._getContent(id, tab.type);
-        if (!this._undoStacks[id]) this._undoStacks[id] = [];
-
-        if (tab.type === 'tasks') {
-            this._undoStacks[id].push({
-                type: 'tasks', tasks: content.tasks.map(t => t),
-            });
-        } else {
-            const ct = this._getFocusedClutterText();
-            this._undoStacks[id].push({
-                type: 'text', text: content.text,
-                cursor: ct ? this._cursorPos(ct) : 0,
-            });
-        }
-
-        this._restoreSnapshot(tab, content, rStack.pop());
+        if (!tab) return Clutter.EVENT_STOP;
+        const stack = this._redoStacks[tab.id];
+        if (!stack?.length) return Clutter.EVENT_STOP;
+        if (!this._undoStacks[tab.id]) this._undoStacks[tab.id] = [];
+        this._undoStacks[tab.id].push(this._makeSnapshot(tab));
+        this._restoreSnapshot(tab, stack.pop());
         return Clutter.EVENT_STOP;
     }
 
-    _restoreSnapshot(tab, content, snapshot) {
-        this._isMutating = true;
+    _makeSnapshot(tab) {
+        const view = this._views.get(tab.id);
+        const content = this._getContent(tab.id, tab.type);
+        if (tab.type === 'tasks') {
+            const tasks = view?.getTasks ? view.getTasks() : (content.tasks ?? []);
+            return { type: 'tasks', tasks: [...tasks] };
+        }
+        const ct = view?.textActor ?? this._getFocusedClutterText();
+        return { type: 'text', text: content.text ?? '', cursor: ct ? cursorPos(ct) : 0 };
+    }
 
+    _restoreSnapshot(tab, snapshot) {
+        const view = this._views.get(tab.id);
+        const content = this._getContent(tab.id, tab.type);
+        this._isMutating = true;
         if (snapshot.type === 'tasks') {
-            content.tasks = snapshot.tasks;
+            if (view?.setTasks) view.setTasks(snapshot.tasks);
+            else content.tasks = snapshot.tasks;
             this._queueSave();
             this._isMutating = false;
-            // Re-render task list to reflect restored state
-            this._dropView(tab.id);
-            this._renderUI();
+            if (view?.refreshTasks) view.refreshTasks();
+            this._syncSiblings(view, content.text);
         } else {
             content.text = snapshot.text;
             this._queueSave();
-            const ct = this._getFocusedClutterText();
-            if (ct) {
-                ct.set_text(snapshot.text);
-                ct.set_cursor_position(
-                    Math.min(snapshot.cursor, snapshot.text.length));
+            if (view?.setText) {
+                view.setText(snapshot.text, true);
+                const charLen = [...(view.textActor?.get_text() ?? '')].length;
+                if (view.textActor)
+                    setCaret(view.textActor, Math.min(snapshot.cursor, charLen));
             }
             this._isMutating = false;
-            if (ct) this._applyMarkdown(ct);
+            this._syncSiblings(view, snapshot.text);
         }
     }
 
-    /**
-     * After a guarded mutation (paste/cut), sync the in-memory content,
-     * queue a save, and re-apply markdown if we're in a text tab.
-     */
-    _syncAfterMutation() {
-        const tab = this._activeTab();
-        const content = this._getContent(tab.id, tab.type);
-
-        if (tab.type === 'text') {
-            const ct = this._getFocusedClutterText();
-            if (ct) {
-                content.text = ct.get_text() || '';
-                this._applyMarkdown(ct);
-            }
+    _syncSiblings(sourceView, text) {
+        if (!sourceView?.note) return;
+        for (const [id, other] of this._views) {
+            if (other === sourceView || other.note !== sourceView.note) continue;
+            // Clear sibling undo stack so Ctrl+Z never reverts changes from another tab
+            this._clearUndo(id);
+            if (other.textActor && text !== undefined)
+                other.setText(text, true);
+            else if (other.refreshTasks)
+                other.refreshTasks();
         }
-        // Tasks sync themselves via their own text-changed handlers
-        this._queueSave();
     }
 
     // ==========================================
-    //  PANEL SIZE & DETACHING
+    //  PANEL SIZE, DRAG & DETACHING
     // ==========================================
 
     _applyPanelSize(
         width = this._settings.get_int('panel-width'),
         height = this._settings.get_int('panel-height')
     ) {
-        // Without the menu around it, a long note would grow without limit
         if (!height && this._floatBox) height = 300;
         this._mainBox.set_style(
             `width: ${width}px; ${height ? `height: ${height}px;` : 'min-height: 250px;'}`);
@@ -948,7 +1093,6 @@ export default class QuickNotesExtension extends Extension {
         return Boolean(this._drag);
     }
 
-    /** Follow the pointer until the button is released. */
     startDrag(actor, event, onMove, onEnd) {
         this._drag?.end();
         const [x0, y0] = event.get_coords();
@@ -979,30 +1123,29 @@ export default class QuickNotesExtension extends Extension {
         this._drag = drag;
     }
 
-    /** Resize the panel from one side: { x, y }, see `makeResizable`. */
     _startResize(side, event) {
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         const monitor = Main.layoutManager.findMonitorForActor(this._root) ??
             Main.layoutManager.primaryMonitor;
         const { width: w0, height: h0 } = this._mainBox;
-
         const float = this._floatBox;
         const [x0, y0] = float?.get_position() ?? [];
+
         let widthFor = (dx) => w0 + side.x * dx;
         if (!float) {
-            // The menu is centred on the icon until it hits the screen edge;
-            // from there on it only grows to the left.
             const border = this._indicator.menu.actor.width - w0;
             const [iconX] = this._indicator.get_transformed_position();
-            const right = monitor.x + monitor.width - iconX - this._indicator.width / 2;
+            const iconCenter = iconX + this._indicator.width / 2;
+            const leftAvail = iconCenter - monitor.x;
+            const rightAvail = monitor.x + monitor.width - iconCenter;
             const total = w0 + border;
-            const left0 = total / 2 <= right ? total / 2 : total - right;
-            const isCentred = total / 2 <= right;
+            const isCentered = total / 2 <= leftAvail && total / 2 <= rightAvail;
+            const pinnedLeft = total / 2 > leftAvail;
+
             widthFor = (dx) => {
-                // At the screen edge the right border can only shrink the menu
-                if (side.x > 0) return w0 + (isCentred ? 2 * dx : dx);
-                const left = left0 - dx;
-                return left + Math.min(left, right) - border;
+                if (isCentered) return w0 + 2 * side.x * dx;
+                if (pinnedLeft) return side.x > 0 ? w0 + dx : w0 - dx;
+                return side.x < 0 ? w0 - dx : w0 + dx;
             };
         }
 
@@ -1010,13 +1153,11 @@ export default class QuickNotesExtension extends Extension {
             Math.round(Math.min(Math.max(value, min * scale), max) / scale);
         let size = null;
         this.startDrag(float ?? this._indicator.menu.box, event, (dx, dy) => {
-            // The dimension that is not being changed keeps its setting
             size = [
                 side.x ? clamp(widthFor(dx), MIN_WIDTH, monitor.width * 0.9) : undefined,
                 side.y ? clamp(h0 + side.y * dy, MIN_HEIGHT, monitor.height * 0.85) : undefined,
             ];
             this._applyPanelSize(...size);
-            // The opposite border stays in place
             float?.set_position(
                 side.x < 0 ? Math.round(x0 + w0 - size[0] * scale) : x0,
                 side.y < 0 ? Math.round(y0 + h0 - size[1] * scale) : y0);
@@ -1027,17 +1168,16 @@ export default class QuickNotesExtension extends Extension {
         });
     }
 
-    /** Move the panel out of the menu, floating above every window. */
     _detach() {
         if (this._floatBox) return;
         let [x, y] = this._settings.get_value('detached-position').deepUnpack();
         if (x < 0 || y < 0) [x, y] = this._root.get_transformed_position();
 
-        this._indicator.menu.close();
+        closeMenu(this._indicator.menu);
         this._menuItem.remove_child(this._root);
-        this._menuItem.hide(); // an empty menu does not open
+        this._menuItem.hide();
 
-        this._floatBox = createFloat('padding: 6px;', (event) => this._moveFloat(event));
+        this._floatBox = createFloat('quicknotes-float', (event) => this._moveFloat(event), this);
         this._floatBox.add_child(this._root);
         makeResizable(this, this._floatBox, this._root, true,
             (side, event) => this._startResize(side, event));
@@ -1046,11 +1186,15 @@ export default class QuickNotesExtension extends Extension {
                 this._lastPress = GLib.get_monotonic_time();
             return Clutter.EVENT_PROPAGATE;
         });
-        Main.layoutManager.addChrome(this._floatBox);
+
+        const trackFullscreen = this._settings.get_boolean('hide-in-fullscreen');
+        Main.layoutManager.addChrome(this._floatBox, { trackFullscreen });
 
         this._updateDetachedUI(true);
+        this._applyOpacityAll();
         placeFloat(this._floatBox, x, y);
         this._saveFloatPosition();
+        this._syncFloatVisibility();
         this._renderUI();
     }
 
@@ -1059,15 +1203,17 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _saveFloatPosition() {
+        if (!this._floatBox) return;
         this._settings.set_value('detached-position', new GLib.Variant(
             '(ii)', this._floatBox.get_position().map(Math.round)));
     }
 
-    /** Put the panel back under its icon, and open it. */
     _attach() {
         if (!this._floatBox) return;
         this._drag?.end();
         this._floatBox.remove_child(this._root);
+        if (this._floatBox.get_parent())
+            Main.layoutManager.removeChrome(this._floatBox);
         this._floatBox.destroy();
         this._floatBox = null;
 
@@ -1079,17 +1225,24 @@ export default class QuickNotesExtension extends Extension {
 
     _updateDetachedUI(detached) {
         this._settings.set_boolean('detached', detached);
-        this._pinIcon.set_style(`color: ${detached ? '#3584e4' : '#aaa'};`);
+        this._updateDetachedIconStyle();
         this._applyPanelSize();
     }
 
-    /**
-     * On Wayland, clicking a window does not take the keyboard from the shell.
-     * While a floating box has it, release it when clicking elsewhere.
-     */
+    _updateDetachedIconStyle() {
+        if (!this._pinBtn) return;
+        const detached = Boolean(this._floatBox);
+        if (detached) {
+            this._pinBtn.add_style_class_name('quicknotes-header-btn-active');
+            this._pinBtn.set_style(`color: ${this._accentHex};`);
+        } else {
+            this._pinBtn.remove_style_class_name('quicknotes-header-btn-active');
+            this._pinBtn.set_style('');
+        }
+    }
+
     _watchFocus() {
-        const boxes = () =>
-            [this._floatBox, ...[...this._pins.values()].map(p => p.box)].filter(Boolean);
+        const boxes = () => this._floatingBoxes();
         const isInside = (actor) => Boolean(actor && boxes().some(b => b.contains(actor)));
 
         if (!isInside(global.stage.get_key_focus())) {
@@ -1110,38 +1263,19 @@ export default class QuickNotesExtension extends Extension {
     }
 
     // ==========================================
-    //  PINNED TABS (one floating box each)
+    //  PINNED TABS
     // ==========================================
 
-    _loadPinData() {
-        try {
-            const data = JSON.parse(this._settings.get_string('pinned-tabs'));
-            if (data && typeof data === 'object') return data;
-        } catch (e) {
-            console.error(`QuickNotes: Bad pinned-tabs — ${e}`);
-        }
-        return {};
-    }
-
-    _savePinData() {
-        this._settings.set_string('pinned-tabs', JSON.stringify(this._pinData));
-    }
-
-    /**
-     * Move a tab out of the panel into its own floating box.
-     *
-     * @param event if given, the tab is being dragged: put it under the
-     *     pointer and keep moving it until the button is released
-     */
     _pinTab(id, event = null) {
-        const data = this._pinData[id] ??= {
-            width: this._settings.get_int('panel-width') - 60, height: 180,
+        const pinData = this._storage.pinData;
+        const data = pinData[id] ??= {
+            width: Math.max(180, this._settings.get_int('panel-width') - 60),
+            height: 200,
         };
         const [panelX, panelY] = this._root.get_transformed_position();
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         if (event) {
             const [x, y] = event.get_coords();
-            // Grabbed by its name, in the top right corner
             data.x = x - (data.width - 40) * scale;
             data.y = y - 10 * scale;
         } else if (data.x === undefined) {
@@ -1150,27 +1284,25 @@ export default class QuickNotesExtension extends Extension {
         }
         data.pinned = true;
 
-        // The open menu holds the pointer and covers the new box
-        this._indicator.menu.close();
+        closeMenu(this._indicator.menu);
+        this._hiddenFloats = false;
+        this._updateIndicatorDim();
         this._renderUI(false);
         const pin = this._pins.get(id);
-        if (event) pin.startMove(event);
-        else pin.save();
+        if (event) pin?.startMove(event);
+        else pin?.save();
     }
 
     _unpinTab(id) {
         this._drag?.end();
-        if (this._pinData[id]) this._pinData[id].pinned = false;
-        this._savePinData();
-        this._data.activeTabId = id;
+        if (this._storage.pinData[id])
+            this._storage.pinData[id].pinned = false;
+        this._storage.savePinData();
+        this._storage.data.activeTabId = id;
         this._queueSave();
         this._renderUI(this._indicator.menu.isOpen);
     }
 
-    /**
-     * Where a pinned note can be dropped to bring it back: its pin in the
-     * floating panel or, if the panel is in the top bar, the icon there.
-     */
     _dropActor(id) {
         return this._floatBox
             ? this._tabBar.get_children().find(child => child._tabId === id)
@@ -1186,12 +1318,11 @@ export default class QuickNotesExtension extends Extension {
             y >= top - margin && y <= top + actor.height + margin;
     }
 
-    /** Show that releasing the button now would bring the note back. */
     _setDropTarget(id, isOver) {
         if (isOver === (this._dropTab === id)) return;
         this._dropTab = isOver ? id : null;
         const pin = this._pins.get(id);
-        if (pin) pin.box.opacity = isOver ? 90 : 255;
+        if (pin) pin.box.opacity = isOver ? 90 : pin.baseOpacity;
 
         const actor = this._dropActor(id);
         if (actor === this._indicator) {
@@ -1202,23 +1333,30 @@ export default class QuickNotesExtension extends Extension {
         }
     }
 
-    /** Create, update and remove the boxes to match the pinned tabs. */
     _renderPins(tabDefs) {
+        const pinData = this._storage.pinData;
+        const trackFullscreen = this._settings.get_boolean('hide-in-fullscreen');
+
         for (const [id, pin] of [...this._pins]) {
-            if (tabDefs.some(t => t.id === id) && this._pinData[id]?.pinned) continue;
-            // Its view, if it still exists, goes back to the panel
+            if (tabDefs.some(t => t.id === id) && pinData[id]?.pinned) continue;
             const view = this._views.get(id);
-            if (view) this._moveView(view, this._contentArea);
+            if (view) {
+                this._moveView(view, this._contentArea);
+                view.applyTheme?.(this._contentArea, null);
+            }
             this._pins.delete(id);
+            pin.detachView();
+            if (pin.box.get_parent())
+                Main.layoutManager.removeChrome(pin.box);
             pin.destroy();
         }
 
         for (const tab of tabDefs) {
-            if (!this._pinData[tab.id]?.pinned) continue;
+            if (!pinData[tab.id]?.pinned) continue;
             let pin = this._pins.get(tab.id);
             if (!pin) {
-                pin = new PinnedNote(this, this._pinData[tab.id], {
-                    onChanged: () => this._savePinData(),
+                pin = new PinnedNote(this, pinData[tab.id], {
+                    onChanged: () => this._storage.savePinData(),
                     onUnpin: () => this._later(() => this._unpinTab(tab.id)),
                     onMove: (x, y) => this._setDropTarget(tab.id, this._isOverDrop(tab.id, x, y)),
                     onDrop: () => {
@@ -1227,326 +1365,840 @@ export default class QuickNotesExtension extends Extension {
                         if (isDropped) this._later(() => this._unpinTab(tab.id));
                         return isDropped;
                     },
+                    onContextMenu: (event) => this._openTabContextMenu(tab.id, event),
+                    onRename: (newTitle) => this._updateTabDef(tab.id, (def) => {
+                        def.title = newTitle;
+                    }),
                 });
-                // Shortcuts in task entries, as in the panel
                 pin.content.connect('captured-event', (_a, event) =>
                     event.type() === Clutter.EventType.KEY_PRESS
                         ? this._handleClipboard(event) : Clutter.EVENT_PROPAGATE);
                 this._pins.set(tab.id, pin);
-                Main.layoutManager.addChrome(pin.box);
+                Main.layoutManager.addChrome(pin.box, { trackFullscreen });
             }
-            pin.update(tab.title, this._hexToRgba(tab.color || '#808080', 0.1));
+            pin.setOpacityPercent(this._effectiveTabOpacity(tab));
+            const color = tab.color || '';
+            const styleMode = this._effectiveTabStyle(tab);
+            pin.update(tab.title, {
+                color,
+                styleMode,
+                isLinked: Boolean(tab.file),
+                fontScale: this._effectiveTabFontScale(tab),
+                isDark: this._isDark,
+            });
 
             const view = this._ensureView(tab);
             if (!view) continue;
             this._moveView(view, pin.content);
+            pin.attachView(view);
             this._refreshView(tab, view);
+            view.applyTheme?.(this._contentArea, pin.surfaceOverride);
         }
+        this._syncFloatVisibility();
     }
 
     _moveView(view, parent) {
         const current = view.actor.get_parent();
         if (current === parent) return;
-        current.remove_child(view.actor);
+        current?.remove_child(view.actor);
         parent.add_child(view.actor);
     }
 
-    /** What the panel shows for a pinned tab: an icon that brings it back. */
-    _buildPinnedChip(tab) {
-        const color = tab.color || '#808080';
-        const box = new St.BoxLayout();
-        box.add_child(new St.Icon({ gicon: this.pinGicon, icon_size: 12 }));
-        const name = new St.Label({
-            text: tab.title, visible: false, style: 'padding-left: 4px;',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        box.add_child(name);
-        const chip = new St.Button({ child: box });
-        let isDrop = false;
-        const restyle = () => {
-            name.visible = chip.hover || isDrop;
-            chip.set_style(`padding: 4px 7px; margin-right: 4px; border-radius: 4px;
-                border: 1px solid ${isDrop ? '#fff' : this._hexToRgba(color, 0.4)};
-                ${isDrop ? `background-color: ${color}; color: #fff;` : `color: ${color};`}`);
-        };
-        chip._showDrop = (value) => {
-            isDrop = value;
-            restyle();
-        };
-        const hoverId = chip.connect('notify::hover', restyle);
-        restyle();
-        chip.connect('destroy', () => chip.disconnect(hoverId));
-        chip.connect('clicked', () => this._later(() => this._unpinTab(tab.id)));
-        return chip;
-    }
-
     // ==========================================
-    //  TABS: BUTTONS, RENAMING, REORDERING, ADDING
+    //  TAB ACTIONS & CONTEXT MENU
     // ==========================================
-
-    _buildTabButton(tab, isActive) {
-        const color = tab.color || '#808080';
-        const label = new St.Label({
-            text: tab.title, x_expand: true,
-            x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
-        });
-        const content = new St.BoxLayout({ x_expand: true });
-        content.add_child(label);
-        const hasPin = isActive && this._settings.get_boolean('show-tab-pins');
-        if (hasPin) {
-            const pin = new St.Button({
-                child: new St.Icon({ gicon: this.pinGicon, icon_size: 11 }),
-                style: 'padding: 0 0 0 6px;', opacity: 190,
-            });
-            pin.connect('clicked', () => this._later(() => this._pinTab(tab.id)));
-            content.add_child(pin);
-        }
-        const btn = new St.Button({ child: content });
-        const base = `padding: 4px ${hasPin ? 7 : 12}px 4px 12px; margin-right: 4px; border-radius: 4px;
-                      min-width: ${this._settings.get_int('tab-min-width')}px;`;
-        const restyle = () => btn.set_style(isActive
-            ? `${base} background-color: ${color}; color: #fff; font-weight: bold;`
-            : `${base}
-               background-color: ${this._hexToRgba(color, btn.hover ? 0.32 : 0.25)};
-               color: ${color};`);
-        const hoverId = btn.connect('notify::hover', restyle);
-        btn.connect('destroy', () => btn.disconnect(hoverId));
-        restyle();
-
-        // Drag to reorder: swap with a neighbour when passing its centre
-        let pressX = null;
-        let dragged = false;
-        btn.connect('button-press-event', (_a, event) => {
-            pressX = event.get_coords()[0];
-            dragged = false;
-            return Clutter.EVENT_PROPAGATE;
-        });
-        btn.connect('motion-event', (_a, event) => {
-            if (pressX === null) return Clutter.EVENT_PROPAGATE;
-            const [x, y] = event.get_coords();
-
-            // Dragged out of the tab bar: pin it, and keep dragging
-            const top = this._headerBar.get_transformed_position()[1];
-            const margin = this._headerBar.height;
-            if (y < top - margin || y > top + 2 * margin) {
-                pressX = null;
-                dragged = true;
-                this._pinTab(tab.id, event);
-                return Clutter.EVENT_STOP;
-            }
-
-            if (!dragged && Math.abs(x - pressX) < 8) return Clutter.EVENT_PROPAGATE;
-            dragged = true;
-
-            const siblings = this._tabBar.get_children();
-            const index = siblings.indexOf(btn);
-            // Added up by hand: positions are stale until the next layout
-            let edge = this._tabBar.get_transformed_position()[0];
-            const centres = siblings.map(child => {
-                const centre = edge + child.width / 2;
-                edge += child.width;
-                return centre;
-            });
-            if (index > 0 && x < centres[index - 1])
-                this._tabBar.set_child_at_index(btn, index - 1);
-            else if (index < siblings.length - 1 && x > centres[index + 1])
-                this._tabBar.set_child_at_index(btn, index + 1);
-            return Clutter.EVENT_STOP;
-        });
-        btn.connect('button-release-event', () => {
-            if (pressX === null) return Clutter.EVENT_PROPAGATE;
-            pressX = null;
-            if (!dragged) return Clutter.EVENT_PROPAGATE;
-            const order = this._tabBar.get_children().map(child => child._tabId);
-            this._later(() => this._saveTabDefs(this._getTabDefs().sort(
-                (a, b) => order.indexOf(a.id) - order.indexOf(b.id))));
-            return Clutter.EVENT_PROPAGATE;
-        });
-
-        btn.connect('clicked', () => {
-            if (dragged) return;
-            const now = GLib.get_monotonic_time();
-            const last = this._lastTabClick;
-            this._lastTabClick = { id: tab.id, time: now };
-            if (last?.id === tab.id && now - last.time < 400000) {
-                this._lastTabClick = null;
-                this._renamingTab = tab.id;
-            } else if (isActive && !this._adding) {
-                return;
-            }
-            this._adding = false;
-            this._data.activeTabId = tab.id;
-            this._queueSave();
-            this._renderUI();
-        });
-        return btn;
-    }
-
-    _buildRenameEntry(tab) {
-        const entry = new St.Entry({
-            text: tab.title, can_focus: true,
-            style: 'width: 110px; padding: 2px 6px; margin-right: 4px;',
-        });
-        const finish = (save) => {
-            if (this._renameEntry !== entry) return;
-            const title = entry.get_text().trim();
-            this._renameEntry = null;
-            this._renamingTab = null;
-            // Deferred: rendering destroys this entry
-            this._later(() => {
-                const defs = this._getTabDefs();
-                const def = defs.find(t => t.id === tab.id);
-                if (save && title && def && title !== def.title) {
-                    def.title = title;
-                    this._saveTabDefs(defs);
-                } else {
-                    this._renderUI();
-                }
-            });
-        };
-        entry.clutter_text.connect('activate', () => finish(true));
-        entry.clutter_text.connect('key-focus-in', () =>
-            entry.clutter_text.set_selection(0, -1));
-        // Closing the menu (Escape) cancels; clicking elsewhere saves
-        entry.clutter_text.connect('key-focus-out', () =>
-            finish(Boolean(this._floatBox) || this._indicator.menu.isOpen));
-        entry.clutter_text.connect('key-press-event', (_a, event) => {
-            if (event.get_key_symbol() !== Clutter.KEY_Escape)
-                return Clutter.EVENT_PROPAGATE;
-            finish(false);
-            return Clutter.EVENT_STOP;
-        });
-        return entry;
-    }
-
-    _buildAddView() {
-        const box = new St.BoxLayout({ vertical: true, x_expand: true });
-        const option = (label, onClick) => {
-            const btn = new St.Button({
-                label, x_align: Clutter.ActorAlign.START,
-                style: `padding: 6px 12px; margin-bottom: 6px; border-radius: 4px;
-                        background-color: rgba(128,128,128,0.2);`,
-            });
-            btn.connect('clicked', onClick);
-            box.add_child(btn);
-        };
-        option('Local note…', () => this._chooseFile(false));
-        option('New local note…', () => this._chooseFile(true));
-        option('Quick note', () => this._addTab({ title: 'Notes', type: 'text' }));
-        option('Task list', () => this._addTab({ title: 'Tasks', type: 'tasks' }));
-        this._addView = box;
-        this._contentArea.add_child(box);
-    }
 
     _addTab(tab) {
-        const defs = this._getTabDefs();
+        const defs = this._storage.getTabDefs();
         const used = defs.map(t => t.color);
-        tab.id = String(Date.now());
-        tab.color = TAB_COLORS.find(c => !used.includes(c)) ??
-            TAB_COLORS[defs.length % TAB_COLORS.length];
+        const defColor = this._settings.get_string('default-tab-color') || 'auto';
+        tab.id = this._storage.generateId();
+        if (defColor === 'none') {
+            tab.color = '';
+        } else if (/^#[0-9a-f]{6}$/i.test(defColor)) {
+            tab.color = defColor.toLowerCase();
+        } else {
+            tab.color = TAB_COLORS.find(c => !used.includes(c)) ??
+                TAB_COLORS[defs.length % TAB_COLORS.length];
+        }
 
         this._adding = false;
-        this._data.activeTabId = tab.id;
+        this._storage.data.activeTabId = tab.id;
         this._queueSave();
-        // Local notes are named after their file; the others need a name
         if (!tab.file) this._renamingTab = tab.id;
         this._settings.set_boolean('enable-tabs', true);
-        this._saveTabDefs([...defs, tab]);
+        this._storage.saveTabDefs([...defs, tab]);
     }
 
-    /** The shell has no file dialog of its own, so zenity shows it. */
-    _chooseFile(create) {
-        const last = this._getTabDefs().map(t => t.file).filter(Boolean).pop();
-        const dir = last ? GLib.path_get_dirname(last) : GLib.get_home_dir();
-        const argv = [
-            'zenity', '--file-selection',
-            `--title=${create ? 'Create note' : 'Link note'}`,
-            `--filename=${dir}/${create ? 'Note.md' : ''}`,
-            '--file-filter=Notes (.md, .txt) | *.md *.txt',
-        ];
-        if (create) argv.push('--save');
+    _deleteTab(tabId) {
+        const defs = this._storage.getTabDefs();
+        if (defs.length <= 1) return;
+        const next = defs.filter(t => t.id !== tabId);
+        if (this._storage.data.activeTabId === tabId)
+            this._storage.data.activeTabId = next[0].id;
+        this._clearUndo(tabId);
+        this._dropView(tabId);
+        this._storage.saveTabDefs(next);
+    }
 
+    _updateTabDef(tabId, mutator) {
+        const defs = this._storage.getTabDefs();
+        const def = defs.find(t => t.id === tabId);
+        if (!def) return;
+        mutator(def);
+        this._storage.saveTabDefs(defs);
+    }
+
+    async _chooseFile(create, targetTabId = null) {
+        const last = this._storage.getTabDefs().map(t => t.file).filter(Boolean).pop();
+        const folder = last ? GLib.path_get_dirname(expandPath(last)) : GLib.get_home_dir();
         const inMenu = !this._floatBox;
-        this._indicator.menu.close(); // it would block the dialog
-        this._chooser?.force_exit();
-        try {
-            const proc = Gio.Subprocess.new(argv,
-                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
-            this._chooser = proc;
-            proc.communicate_utf8_async(null, null, (_p, res) => {
-                if (this._chooser !== proc) return;
-                this._chooser = null;
-                try {
-                    const [, out] = proc.communicate_utf8_finish(res);
-                    let path = out?.replace(/\n$/, '');
-                    if (!path) return; // cancelled
-                    if (create) {
-                        if (!/\.(md|txt)$/i.test(path)) path += '.md';
-                        // An existing file is linked as is, never emptied
-                        const file = Gio.File.new_for_path(path);
-                        if (!file.query_exists(null))
-                            file.create(Gio.FileCreateFlags.NONE, null).close(null);
-                    }
-                    this._lastPress = GLib.get_monotonic_time();
-                    this._addTab({
-                        title: GLib.path_get_basename(path).replace(/\.(md|txt)$/i, ''),
-                        type: 'text', file: path,
-                    });
-                    if (inMenu && !this._floatBox) this._indicator.menu.open();
-                } catch (e) {
-                    Main.notifyError('QuickNotes', e.message);
-                }
-            });
-        } catch (e) {
-            Main.notifyError('QuickNotes', `Could not open the file dialog: ${e.message}`);
+        closeMenu(this._indicator.menu);
+
+        const result = await this._chooser.choose({ create, folder, initialName: 'Note.md' });
+        if (!this._settings) return;
+
+        if (result.fallback) {
+            Main.notifyError('QuickNotes', 'Desktop file portal unavailable. Opening Preferences to link a file.');
+            this.openPreferences();
+            return;
         }
+        if (result.error) {
+            Main.notifyError('QuickNotes', result.error.message);
+            return;
+        }
+        if (!result.path) return;
+
+        const path = result.path;
+        this._lastPress = GLib.get_monotonic_time();
+        if (targetTabId) {
+            this._updateTabDef(targetTabId, (def) => { def.file = path; });
+        } else {
+            this._addTab({
+                title: GLib.path_get_basename(path).replace(/\.(md|txt)$/i, ''),
+                type: 'text',
+                file: path,
+            });
+        }
+        if (inMenu && !this._floatBox)
+            this._indicator.menu.open();
     }
 
     // ==========================================
-    //  UI RENDERING
+    //  EXTERNAL FILE / FOLDER DRAG & DROP
+    // ==========================================
+
+    _findDropTarget(x, y) {
+        const contains = (box) => {
+            if (!box?.visible || !box.mapped) return false;
+            const [bx, by] = box.get_transformed_position();
+            const [bw, bh] = box.get_transformed_size();
+            return x >= bx && x <= bx + bw && y >= by && y <= by + bh;
+        };
+
+        const pinEntries = [...this._pins.entries()].filter(([, p]) => contains(p.box));
+        if (pinEntries.length) {
+            // Pick topmost pinned note according to container child order
+            pinEntries.sort(([, a], [, b]) => {
+                const parent = a.box.get_parent();
+                if (!parent || parent !== b.box.get_parent()) return 0;
+                const children = parent.get_children();
+                return children.indexOf(b.box) - children.indexOf(a.box);
+            });
+            const [tabId, pin] = pinEntries[0];
+            return { type: 'pin', tabId, pin, box: pin.box };
+        }
+
+        const panelBox = this._floatBox && contains(this._floatBox)
+            ? this._floatBox
+            : (this._indicator?.menu?.isOpen && contains(this._root) ? this._root : null);
+        if (panelBox) {
+            const defs = this._storage.getTabDefs();
+            const inPanel = defs.filter(t => !this._storage.pinData[t.id]?.pinned);
+            const activeTab = inPanel.find(t => t.id === this._storage.data.activeTabId) ?? inPanel[0] ?? null;
+            return { type: 'panel', tabId: activeTab?.id ?? null, pin: null, box: panelBox };
+        }
+        return null;
+    }
+
+    _onDropHover(target, items) {
+        for (const pin of this._pins.values())
+            pin.setDropHighlight(null);
+        this._contentArea?.remove_style_class_name('quicknotes-drop-target');
+
+        if (!target || (items !== null && items.length === 0))
+            return;
+
+        let iconName = 'insert-link-symbolic';
+        let label = 'Drop to link…';
+        if (items && items.length === 1) {
+            const item = items[0];
+            if (item.kind === 'text') {
+                iconName = 'document-open-symbolic';
+                label = `Drop “${item.displayName}”`;
+            } else if (item.kind === 'folder') {
+                iconName = 'folder-symbolic';
+                label = `Drop folder “${item.displayName}”`;
+            } else if (item.kind === 'url') {
+                iconName = 'web-browser-symbolic';
+                label = 'Drop web link';
+            } else {
+                iconName = 'insert-link-symbolic';
+                label = `Drop link to “${item.displayName}”`;
+            }
+        } else if (items && items.length > 1) {
+            iconName = 'document-open-symbolic';
+            label = `Drop ${items.length} items`;
+        }
+
+        if (target.pin)
+            target.pin.setDropHighlight({ iconName, label, accentHex: this._accentHex });
+        else
+            this._contentArea?.add_style_class_name('quicknotes-drop-target');
+    }
+
+    _isTabEmptyAndUnlinked(tab) {
+        if (!tab || tab.file || tab.type === 'tasks') return false;
+        const text = this._storage.getInternalContent(tab.id, 'text').text || '';
+        return !text.trim();
+    }
+
+    _handleExternalDrop(target, items, x, y, shiftHeld) {
+        if (!items?.length || !this._settings) return;
+        const defs = this._storage.getTabDefs();
+        const tab = target.tabId ? defs.find(t => t.id === target.tabId) ?? null : null;
+        const rawPref = this._settings.get_string('drop-file-action') || 'ask';
+        const pref = shiftHeld || !VALID_DROP_ACTIONS.includes(rawPref) ? 'ask' : rawPref;
+
+        if (pref !== 'ask') {
+            if (items.length === 1) {
+                const item = items[0];
+                if (item.kind === 'text') {
+                    if (pref === 'beside') {
+                        this._openFilesBeside(target.pin, [item]);
+                        return;
+                    }
+                    if (pref === 'replace') {
+                        if (tab) this._linkFileToTab(tab.id, item.path);
+                        else this._addFilesAsPanelTabs([item]);
+                        return;
+                    }
+                    if (pref === 'insert-link') {
+                        if (tab) this._insertLinksIntoTab(tab.id, [item]);
+                        else this._addFilesAsPanelTabs([item]);
+                        return;
+                    }
+                    if (pref === 'new-tab') {
+                        this._addFilesAsPanelTabs([item]);
+                        return;
+                    }
+                } else if (item.kind === 'folder') {
+                    if (pref === 'insert-link' && tab) {
+                        this._insertLinksIntoTab(tab.id, [item]);
+                        return;
+                    }
+                } else if (tab) {
+                    this._insertLinksIntoTab(tab.id, [item]);
+                    return;
+                }
+            } else {
+                const textItems = items.filter(i => i.kind === 'text');
+                if (pref === 'beside') {
+                    if (textItems.length) this._openFilesBeside(target.pin, textItems);
+                    else if (tab) this._insertLinksIntoTab(tab.id, items);
+                    return;
+                }
+                if (pref === 'new-tab') {
+                    if (textItems.length) this._addFilesAsPanelTabs(textItems);
+                    else if (tab) this._insertLinksIntoTab(tab.id, items);
+                    return;
+                }
+                if (pref === 'insert-link' && tab) {
+                    this._insertLinksIntoTab(tab.id, items);
+                    return;
+                }
+                // 'replace' cannot replace one tab with multiple files — fall through to ask
+            }
+        }
+
+        // Smart empty-note shortcut in 'ask' mode (hold Shift to force the popup)
+        if (!shiftHeld && items.length === 1 && items[0].kind === 'text' && this._isTabEmptyAndUnlinked(tab)) {
+            this._linkFileToTab(tab.id, items[0].path);
+            return;
+        }
+
+        this._showDropActionPopup(target, tab, items, x, y);
+    }
+
+    _showDropActionPopup(target, tab, items, x, y) {
+        this._contextMenu?.close();
+        let rememberChoice = false;
+        const maybeRemember = (action) => {
+            if (rememberChoice && VALID_DROP_ACTIONS.includes(action))
+                this._settings.set_string('drop-file-action', action);
+        };
+
+        this._contextMenu = showPopupOverlay(x, y, ({ addHeader, addItem, addSeparator, addToggle }) => {
+            if (items.length === 1) {
+                const item = items[0];
+                if (item.kind === 'text') {
+                    const subtitle = tab?.file
+                        ? `Currently linked to “${GLib.path_get_basename(tab.file)}”`
+                        : (tab ? 'Current note has content (kept if unlinked)' : 'Choose how to open this file');
+                    addHeader(item.displayName, subtitle, 'text-x-generic-symbolic');
+                    addItem('Open beside as pinned note', () => {
+                        maybeRemember('beside');
+                        this._openFilesBeside(target.pin, [item]);
+                    }, { iconName: 'window-new-symbolic' });
+                    if (tab) {
+                        addItem('Link to this note (replace)', () => {
+                            maybeRemember('replace');
+                            this._linkFileToTab(tab.id, item.path);
+                        }, { iconName: 'insert-link-symbolic' });
+                        addItem('Insert clickable link', () => {
+                            maybeRemember('insert-link');
+                            this._insertLinksIntoTab(tab.id, [item]);
+                        }, { iconName: 'edit-paste-symbolic' });
+                    }
+                    addItem('Add as new panel tab', () => {
+                        maybeRemember('new-tab');
+                        this._addFilesAsPanelTabs([item]);
+                    }, { iconName: 'tab-new-symbolic' });
+                    addSeparator();
+                    addToggle("Don't ask again", false, (v) => { rememberChoice = v; });
+                    return;
+                }
+
+                if (item.kind === 'folder') {
+                    addHeader(`${item.displayName}/`, 'Folder dropped', 'folder-symbolic');
+                    if (tab) {
+                        addItem('Insert clickable folder link', () => {
+                            maybeRemember('insert-link');
+                            this._insertLinksIntoTab(tab.id, [item]);
+                        }, { iconName: 'insert-link-symbolic' });
+                    }
+                    addItem('New Markdown note in folder', () => {
+                        this._createNoteInDroppedFolder(item.path, target, tab);
+                    }, { iconName: 'document-new-symbolic' });
+                    const notes = listNotesInFolder(item.path, 4);
+                    if (notes.length) {
+                        addSeparator();
+                        const empty = this._isTabEmptyAndUnlinked(tab);
+                        for (const n of notes) {
+                            const label = empty
+                                ? `Link “${n.displayName}”`
+                                : `Open “${n.displayName}” beside`;
+                            addItem(label, () => {
+                                if (empty) this._linkFileToTab(tab.id, n.path);
+                                else this._openFilesBeside(target.pin, [n]);
+                            }, { iconName: 'text-x-generic-symbolic' });
+                        }
+                    }
+                    addSeparator();
+                    addToggle("Don't ask again", false, (v) => { rememberChoice = v; });
+                    return;
+                }
+
+                // Single non-text file or URL
+                addHeader(
+                    item.displayName,
+                    'Ctrl+Click link in note to open',
+                    item.kind === 'url' ? 'web-browser-symbolic' : 'application-x-generic-symbolic');
+                if (tab) {
+                    addItem('Insert clickable link', () => {
+                        maybeRemember('insert-link');
+                        this._insertLinksIntoTab(tab.id, [item]);
+                    }, { iconName: 'insert-link-symbolic' });
+                    if (item.path) {
+                        addItem('Insert file path', () => {
+                            this._insertLinksIntoTab(tab.id, [item], true);
+                        }, { iconName: 'edit-copy-symbolic' });
+                    }
+                }
+                addSeparator();
+                addToggle("Don't ask again", false, (v) => { rememberChoice = v; });
+                return;
+            }
+
+            // Multiple dropped items
+            const textItems = items.filter(i => i.kind === 'text');
+            const folderCount = items.filter(i => i.kind === 'folder').length;
+            const otherCount = items.length - textItems.length - folderCount;
+            const parts = [];
+            if (textItems.length) parts.push(`${textItems.length} note${textItems.length === 1 ? '' : 's'}`);
+            if (folderCount) parts.push(`${folderCount} folder${folderCount === 1 ? '' : 's'}`);
+            if (otherCount) parts.push(`${otherCount} file${otherCount === 1 ? '' : 's'}`);
+            addHeader(`${items.length} items dropped`, parts.join(', '), 'document-open-symbolic');
+
+            if (textItems.length) {
+                const count = Math.min(textItems.length, 6);
+                addItem(`Open ${count} note${count === 1 ? '' : 's'} beside as pinned`, () => {
+                    maybeRemember('beside');
+                    this._openFilesBeside(target.pin, textItems);
+                }, { iconName: 'window-new-symbolic' });
+                addItem(`Add ${count} note${count === 1 ? '' : 's'} as panel tabs`, () => {
+                    maybeRemember('new-tab');
+                    this._addFilesAsPanelTabs(textItems);
+                }, { iconName: 'tab-new-symbolic' });
+            }
+            if (tab) {
+                addItem(`Insert clickable links to all ${items.length} items`, () => {
+                    maybeRemember('insert-link');
+                    this._insertLinksIntoTab(tab.id, items);
+                }, { iconName: 'insert-link-symbolic' });
+            }
+            addSeparator();
+            addToggle("Don't ask again", false, (v) => { rememberChoice = v; });
+        });
+    }
+
+    _linkFileToTab(tabId, path) {
+        const stripExt = (p) => GLib.path_get_basename(p).replace(/\.(md|markdown|txt)$/i, '');
+        this._updateTabDef(tabId, (def) => {
+            const prevTitle = (def.title || '').trim();
+            const isGeneric = !prevTitle || prevTitle === 'Notes' || prevTitle === 'Tasks' ||
+                /^Note\s*\d*$/i.test(prevTitle);
+            const matchesPrevFile = def.file && prevTitle === stripExt(def.file);
+            def.file = path;
+            if (isGeneric || matchesPrevFile)
+                def.title = stripExt(path);
+        });
+    }
+
+    _createLinkedTabsBatch(items, { pin = false, geometries = [] } = {}) {
+        if (!items.length) return [];
+        const defs = this._storage.getTabDefs();
+        const used = defs.map(t => t.color);
+        const defColor = this._settings.get_string('default-tab-color') || 'auto';
+        const created = [];
+
+        items.forEach((item, idx) => {
+            const id = this._storage.generateId();
+            let color;
+            if (defColor === 'none') {
+                color = '';
+            } else if (/^#[0-9a-f]{6}$/i.test(defColor)) {
+                color = defColor.toLowerCase();
+            } else {
+                color = TAB_COLORS.find(c => !used.includes(c)) ??
+                    TAB_COLORS[(defs.length + idx) % TAB_COLORS.length];
+            }
+            used.push(color);
+            const tab = {
+                id,
+                title: GLib.path_get_basename(item.path).replace(/\.(md|markdown|txt)$/i, ''),
+                type: 'text',
+                file: item.path,
+                color,
+            };
+            created.push(tab);
+            if (pin && geometries[idx])
+                this._storage.pinData[id] = { ...geometries[idx], pinned: true };
+        });
+
+        this._adding = false;
+        if (pin) {
+            this._hiddenFloats = false;
+            this._updateIndicatorDim();
+            this._storage.savePinData();
+        } else {
+            this._storage.data.activeTabId = created[0].id;
+            this._queueSave();
+        }
+        this._settings.set_boolean('enable-tabs', true);
+        this._storage.saveTabDefs([...defs, ...created]);
+        return created.map(t => t.id);
+    }
+
+    _openFilesBeside(anchorPin, textItems) {
+        const items = textItems.slice(0, 6);
+        if (!items.length) return;
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const w = anchorPin ? anchorPin.geometry.width : Math.max(180, this._settings.get_int('panel-width') - 60);
+        const h = anchorPin ? anchorPin.geometry.height : 200;
+        const anchorBox = anchorPin?.box ?? this._floatBox ?? this._root;
+        const [ax, ay] = anchorBox.get_transformed_position();
+        const [aw, ah] = anchorBox.get_transformed_size();
+        const wa = safeWorkAreaForPoint(ax + aw / 2, ay + ah / 2);
+        const pw = Math.round(w * scale);
+        const ph = Math.round(h * scale);
+        const gap = Math.round(12 * scale);
+
+        let baseX, baseY;
+        if (ax + aw + gap + pw <= wa.x + wa.width) {
+            baseX = ax + aw + gap;
+            baseY = ay;
+        } else if (ax - gap - pw >= wa.x) {
+            baseX = ax - gap - pw;
+            baseY = ay;
+        } else if (ay + ah + gap + ph <= wa.y + wa.height) {
+            baseX = ax;
+            baseY = ay + ah + gap;
+        } else {
+            baseX = ax + Math.round(24 * scale);
+            baseY = ay + Math.round(24 * scale);
+        }
+
+        const step = Math.round(24 * scale);
+        const geometries = items.map((_, idx) => ({
+            width: w,
+            height: h,
+            x: Math.round(Math.max(wa.x, Math.min(baseX + step * idx, wa.x + wa.width - pw))),
+            y: Math.round(Math.max(wa.y, Math.min(baseY + step * idx, wa.y + wa.height - ph))),
+        }));
+        this._createLinkedTabsBatch(items, { pin: true, geometries });
+    }
+
+    _addFilesAsPanelTabs(textItems) {
+        const items = textItems.slice(0, 6);
+        if (!items.length) return;
+        this._createLinkedTabsBatch(items, { pin: false });
+    }
+
+    _insertLinksIntoTab(tabId, items, asPath = false) {
+        const defs = this._storage.getTabDefs();
+        const tab = defs.find(t => t.id === tabId);
+        if (!tab || !items?.length) return;
+        const view = this._views.get(tabId);
+
+        if (tab.type === 'tasks') {
+            this._pushUndo(tab);
+            const entries = items.map(item =>
+                asPath ? formatFilePaths([item]) : formatMarkdownLinks([item])).filter(Boolean);
+            const current = view?.getTasks
+                ? [...view.getTasks()]
+                : [...(this._getContent(tabId, 'tasks').tasks ?? [])];
+            current.push(...entries);
+            if (view?.setTasks) view.setTasks(current);
+            else this._getContent(tabId, 'tasks').tasks = current;
+            this._queueSave();
+            view?.refreshTasks?.();
+            this._syncSiblings(view, view?.note?.text);
+            return;
+        }
+
+        const snippet = asPath ? formatFilePaths(items) : formatMarkdownLinks(items);
+        if (!snippet) return;
+        const ct = view?.textActor;
+        if (ct && !view.dropped) {
+            this._pushUndo(tab);
+            const prev = ct.get_text() || '';
+            const focused = ct.has_key_focus?.() || global.stage.get_key_focus() === ct;
+            let next, caret;
+            if (focused) {
+                const chars = [...prev];
+                const pos = cursorPos(ct);
+                next = chars.slice(0, pos).join('') + snippet + chars.slice(pos).join('');
+                caret = pos + [...snippet].length;
+            } else {
+                const sep = !prev || prev.endsWith('\n') ? '' : '\n';
+                next = `${prev}${sep}${snippet}`;
+                caret = [...next].length;
+            }
+            this._isMutating = true;
+            ct.set_text(next);
+            setCaret(ct, caret);
+            this._isMutating = false;
+            view.syncAfterMutation();
+            return;
+        }
+
+        const content = this._getContent(tabId, 'text');
+        if (view?.note && !view.note.ready) {
+            Main.notifyError('QuickNotes', 'Linked note is still loading. Try again in a moment.');
+            return;
+        }
+        this._pushUndo(tab);
+        const prev = content.text || '';
+        const sep = !prev || prev.endsWith('\n') ? '' : '\n';
+        content.text = `${prev}${sep}${snippet}`;
+        this._queueSave();
+    }
+
+    _createNoteInDroppedFolder(dirPath, target, tab) {
+        try {
+            const created = createUniqueNoteInFolder(dirPath);
+            if (this._isTabEmptyAndUnlinked(tab))
+                this._linkFileToTab(tab.id, created.path);
+            else if (target.pin)
+                this._openFilesBeside(target.pin, [created]);
+            else
+                this._addFilesAsPanelTabs([created]);
+        } catch (e) {
+            Main.notifyError('QuickNotes', `Could not create note in folder: ${e.message}`);
+        }
+    }
+
+    _recordRecentColor(hex) {
+        const lower = (hex || '').toLowerCase();
+        if (!/^#[0-9a-f]{6}$/.test(lower) || COLOR_PRESETS.includes(lower))
+            return;
+        const prev = this._settings.get_strv('recent-colors')
+            .map(c => c.toLowerCase())
+            .filter(c => c !== lower);
+        this._settings.set_strv('recent-colors', [lower, ...prev].slice(0, 7));
+    }
+
+    _openTabContextMenu(tabOrId, event) {
+        this._contextMenu?.close();
+        const tabId = typeof tabOrId === 'string' ? tabOrId : tabOrId?.id;
+        const defs = this._storage.getTabDefs();
+        // Always read the latest definition so opacity/color/file are never stale
+        const tab = defs.find(t => t.id === tabId);
+        if (!tab) return;
+
+        const [x, y] = event.get_coords();
+        const isPinned = Boolean(this._storage.pinData[tab.id]?.pinned);
+        let confirmDelete = false;
+        let liveColor = tab.color || '';
+        let liveStyle = VALID_PINNED_STYLES.includes(tab.style) ? tab.style : null;
+        let liveFontScale = typeof tab.fontScale === 'number' ? tab.fontScale : null;
+        const globalStyle = VALID_PINNED_STYLES.includes(this._settings.get_string('pinned-style'))
+            ? this._settings.get_string('pinned-style') : 'subtle';
+
+        const applyPinLive = () => {
+            const pin = this._pins.get(tab.id);
+            if (!pin) return;
+            pin.update(tab.title, {
+                color: liveColor,
+                styleMode: liveStyle ?? globalStyle,
+                isLinked: Boolean(tab.file),
+                fontScale: liveFontScale ?? this._settings.get_int('font-scale'),
+                isDark: this._isDark,
+            });
+            this._views.get(tab.id)?.applyTheme?.(this._contentArea, pin.surfaceOverride);
+        };
+
+        this._contextMenu = showPopupOverlay(x, y, ({ addItem, addSeparator, addColorRow, addOpacityRow, addStyleRow, addFontSizeRow }) => {
+            addItem('Rename', () => {
+                if (isPinned) {
+                    this._pins.get(tab.id)?.startRename();
+                } else {
+                    this._renamingTab = tab.id;
+                    this._renderUI();
+                }
+            }, { iconName: 'document-edit-symbolic' });
+
+            const previewColor = (hex) => {
+                liveColor = hex || '';
+                const bg = liveColor ? hexToRgba(liveColor, 0.08) : 'transparent';
+                applyPinLive();
+                this._tabBar.get_children().find(c => c._tabId === tab.id)?._previewColor?.(liveColor);
+                if (!isPinned && this._storage.data.activeTabId === tab.id)
+                    this._contentArea.set_style(`background-color: ${bg};`);
+            };
+            const commitColor = (color) => {
+                liveColor = color || '';
+                this._updateTabDef(tab.id, (def) => { def.color = liveColor; });
+            };
+            addColorRow(tab.color, {
+                recentColors: this._settings.get_strv('recent-colors'),
+                onPreview: previewColor,
+                onCommit: commitColor,
+                onSaveRecent: (hex) => this._recordRecentColor(hex),
+                onClearRecents: () => this._settings.set_strv('recent-colors', []),
+            });
+
+            addOpacityRow(
+                typeof tab.opacity === 'number' ? tab.opacity : null,
+                this._settings.get_int('pinned-opacity'),
+                this._accentHex,
+                (previewOpacity) => {
+                    const effective = previewOpacity ?? this._settings.get_int('pinned-opacity');
+                    this._pins.get(tab.id)?.setOpacityPercent(effective);
+                },
+                (nextOpacity) => {
+                    this._updateTabDef(tab.id, (def) => {
+                        if (nextOpacity === null) delete def.opacity;
+                        else def.opacity = nextOpacity;
+                    });
+                });
+
+            addStyleRow(liveStyle, globalStyle, this._accentHex, (nextStyle) => {
+                liveStyle = nextStyle;
+                applyPinLive();
+                this._updateTabDef(tab.id, (def) => {
+                    if (!nextStyle) delete def.style;
+                    else def.style = nextStyle;
+                });
+            });
+
+            if (tab.type !== 'tasks') {
+                addFontSizeRow(
+                    typeof tab.fontScale === 'number' ? tab.fontScale : null,
+                    this._settings.get_int('font-scale'),
+                    (previewScale) => {
+                        liveFontScale = previewScale;
+                        const effective = previewScale ?? this._settings.get_int('font-scale');
+                        this._views.get(tab.id)?.applyFontScale?.(effective);
+                        this._pins.get(tab.id)?.setFontScale?.(effective);
+                    },
+                    (nextScale) => {
+                        liveFontScale = nextScale;
+                        this._updateTabDef(tab.id, (def) => {
+                            if (nextScale === null) delete def.fontScale;
+                            else def.fontScale = nextScale;
+                        });
+                    });
+            }
+
+            addSeparator();
+
+            addItem(isPinned ? 'Return to panel' : 'Pin floating', () => {
+                this._later(() => {
+                    if (isPinned) this._unpinTab(tab.id);
+                    else this._pinTab(tab.id);
+                });
+            }, { iconName: 'view-pin-symbolic' });
+
+            if (tab.file) {
+                const expanded = expandPath(tab.file);
+                addItem('Open in default app', () => {
+                    try {
+                        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(expanded).get_uri(), null);
+                    } catch (e) {
+                        Main.notifyError('QuickNotes', e.message);
+                    }
+                }, { iconName: 'external-link-symbolic' });
+                addItem('Open containing folder', () => {
+                    try {
+                        const dir = GLib.path_get_dirname(expanded);
+                        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(dir).get_uri(), null);
+                    } catch (e) {
+                        Main.notifyError('QuickNotes', e.message);
+                    }
+                }, { iconName: 'folder-open-symbolic' });
+                addItem('Unlink file', () => {
+                    this._updateTabDef(tab.id, (def) => { delete def.file; });
+                }, { iconName: 'edit-clear-symbolic' });
+            } else {
+                addItem('Link local file…', () => {
+                    this._later(() => this._chooseFile(false, tab.id));
+                }, { iconName: 'document-open-symbolic' });
+            }
+
+            if (defs.length > 1) {
+                addSeparator();
+                addItem('Delete tab', (btn) => {
+                    if (!confirmDelete) {
+                        confirmDelete = true;
+                        const label = btn.child.get_last_child();
+                        if (label) label.text = 'Click again to delete';
+                        return true;
+                    }
+                    this._deleteTab(tab.id);
+                    return false;
+                }, { danger: true, iconName: 'user-trash-symbolic', keepOpen: true });
+            }
+        });
+    }
+
+    _showSectionMenu(anchorBtn, sections, activeIdx, onSelect) {
+        this._contextMenu?.close();
+        const [x, y] = anchorBtn.get_transformed_position();
+        const [, h] = anchorBtn.get_transformed_size();
+
+        this._contextMenu = showPopupOverlay(x, y + h + 4, ({ addItem }) => {
+            const maxVisible = 14;
+            const start = Math.max(0, Math.min(activeIdx - Math.floor(maxVisible / 2),
+                Math.max(0, sections.length - maxVisible)));
+            const end = Math.min(sections.length, start + maxVisible);
+            for (let i = start; i < end; i++) {
+                addItem(`${i + 1}. ${sections[i].title}`, () => onSelect(i), {
+                    active: i === activeIdx,
+                });
+            }
+        });
+    }
+
+    // ==========================================
+    //  UI RENDERING (in-place tab updates)
     // ==========================================
 
     _renderUI(takeFocus = true) {
-        // Only the open menu takes the keyboard by itself. A floating panel
-        // must not steal it from other windows.
         const focus = global.stage.get_key_focus();
         const mayFocus = takeFocus && (this._floatBox
             ? Boolean(focus && this._floatBox.contains(focus)) ||
                 GLib.get_monotonic_time() - this._lastPress < 1000000
             : this._indicator.menu.isOpen);
 
-        this._renameEntry = null;
-        this._tabBar.destroy_all_children();
         this._addView?.destroy();
         this._addView = null;
 
         const useTabs = this._settings.get_boolean('enable-tabs');
-        const tabDefs = this._getTabDefs();
+        const tabDefs = this._storage.getTabDefs();
         this._syncLinkedNotes(tabDefs);
-        const isPinned = (tab) => Boolean(this._pinData[tab.id]?.pinned);
+        const pinData = this._storage.pinData;
+        const isPinned = (tab) => Boolean(pinData[tab.id]?.pinned);
         const inPanel = tabDefs.filter(t => !isPinned(t));
-        // Undefined if all the tabs are pinned
-        const active = inPanel.find(t => t.id === this._data.activeTabId) ?? inPanel[0];
+        const active = inPanel.find(t => t.id === this._storage.data.activeTabId) ?? inPanel[0];
 
-        if (useTabs || inPanel.length < tabDefs.length) {
-            for (const tab of tabDefs) {
-                let child;
-                if (isPinned(tab))
-                    child = this._buildPinnedChip(tab);
-                else if (tab.id === this._renamingTab)
-                    child = this._renameEntry = this._buildRenameEntry(tab);
-                else
-                    child = this._buildTabButton(tab, tab === active);
-                child._tabId = tab.id;
-                this._tabBar.add_child(child);
+        const showBar = useTabs || inPanel.length < tabDefs.length;
+        this._tabScroll.visible = showBar;
+
+        if (showBar) {
+            const minWidth = this._settings.get_int('tab-min-width');
+            const showTabPins = this._settings.get_boolean('show-tab-pins');
+            const structureKey = JSON.stringify({
+                minWidth,
+                showTabPins,
+                renaming: this._renamingTab,
+                tabs: tabDefs.map(t => [t.id, t.title, t.color, t.type, Boolean(t.file), isPinned(t)]),
+            });
+
+            if (structureKey !== this._lastTabStructureKey || (showTabPins && this._tabBar.get_n_children() > 0)) {
+                this._lastTabStructureKey = structureKey;
+                this._renameEntry = null;
+                this._tabBar.destroy_all_children();
+
+                for (const tab of tabDefs) {
+                    let child;
+                    if (isPinned(tab)) {
+                        child = buildPinnedChip(tab, {
+                            pinGicon: this.pinGicon,
+                            onUnpin: (id) => this._later(() => this._unpinTab(id)),
+                            onContextMenu: (t, ev) => this._openTabContextMenu(t.id, ev),
+                        });
+                    } else if (tab.id === this._renamingTab) {
+                        child = this._renameEntry = buildRenameEntry(
+                            tab,
+                            () => Boolean(this._floatBox) || this._indicator.menu.isOpen,
+                            (save, title) => this._finishRename(tab.id, save, title));
+                    } else {
+                        child = buildTabButton(tab, tab === active, {
+                            minWidth,
+                            showTabPins,
+                            pinGicon: this.pinGicon,
+                            headerBar: this._headerBar,
+                            tabBar: this._tabBar,
+                            onPin: (id) => this._later(() => this._pinTab(id)),
+                            onPinDrag: (id, ev) => this._pinTab(id, ev),
+                            onReorder: (order) => this._later(() => {
+                                const sorted = this._storage.getTabDefs().sort(
+                                    (a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+                                this._storage.saveTabDefs(sorted);
+                            }),
+                            onContextMenu: (t, ev) => this._openTabContextMenu(t.id, ev),
+                            onClick: (t, wasActive) => this._onTabClick(t, wasActive),
+                        });
+                    }
+                    this._tabBar.add_child(child);
+                }
+            } else {
+                // Fast path: update active styles in place without recreating actors
+                for (const child of this._tabBar.get_children())
+                    child._updateActive?.(child._tabId === active?.id);
             }
+        } else {
+            this._lastTabStructureKey = null;
+            this._renameEntry = null;
+            this._tabBar.destroy_all_children();
         }
 
-        this._contentArea.set_style(
-            `background-color: ${this._hexToRgba(active?.color, 0.1)};
-             border-radius: 8px; padding: 8px;`);
+        const tint = active?.color ? hexToRgba(active.color, 0.08) : 'transparent';
+        this._contentArea.set_style(`background-color: ${tint};`);
 
-        // Forget the contents of removed or changed tabs
+        // Drop stale views for removed/changed tabs
         for (const [id, view] of [...this._views]) {
             const tab = tabDefs.find(t => t.id === id);
             if (view.type !== tab?.type || view.note !== this._linkedNotes.get(id))
@@ -1554,13 +2206,31 @@ export default class QuickNotesExtension extends Extension {
         }
 
         this._renderPins(tabDefs);
+        this._applyFontScaleAll();
 
         if (this._adding) {
             this._showView(null, null);
-            this._buildAddView();
+            this._addView = buildAddView({
+                onOpenFile: () => this._chooseFile(false),
+                onCreateFile: () => this._chooseFile(true),
+                onQuickNote: () => this._addTab({ title: 'Notes', type: 'text' }),
+                onTasks: () => this._addTab({ title: 'Tasks', type: 'tasks' }),
+                onClose: () => {
+                    this._adding = false;
+                    this._renderUI();
+                },
+            });
+            this._contentArea.add_child(this._addView);
         } else if (!active) {
             this._showView(null, null);
-            this._addView = new St.Label({ text: 'All tabs are pinned', style: 'color: #888;' });
+            this._addView = new St.Label({
+                text: 'All tabs are pinned. Click a pin above to bring one back.',
+                style_class: 'quicknotes-empty-label',
+                x_expand: true,
+            });
+            this._addView.clutter_text.line_wrap = true;
+            this._addView.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+            this._addView.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
             this._contentArea.add_child(this._addView);
         } else {
             this._showView(active, this._ensureView(active));
@@ -1568,28 +2238,56 @@ export default class QuickNotesExtension extends Extension {
 
         if (active && active.id !== this._shownTabId) {
             this._shownTabId = active.id;
-            this._later(() => this._scrollToTab(active.id), 50); // after the layout
+            this._later(() => this._scrollToTab(active.id), 50);
         }
 
-        // Always schedule focus after rendering so tab switches
-        // and menu opens both result in a visible, active cursor.
         if (mayFocus) this._scheduleFocus();
+    }
+
+    _onTabClick(tab, wasActive) {
+        const now = GLib.get_monotonic_time();
+        const last = this._lastTabClick;
+        this._lastTabClick = { id: tab.id, time: now };
+        if (last?.id === tab.id && now - last.time < 400000) {
+            this._lastTabClick = null;
+            this._renamingTab = tab.id;
+        } else if (wasActive && !this._adding) {
+            return;
+        }
+        this._adding = false;
+        this._storage.data.activeTabId = tab.id;
+        this._queueSave();
+        this._renderUI();
+    }
+
+    _finishRename(tabId, save, title) {
+        this._renameEntry = null;
+        this._renamingTab = null;
+        this._later(() => {
+            const defs = this._storage.getTabDefs();
+            const def = defs.find(t => t.id === tabId);
+            if (save && title && def && title !== def.title) {
+                def.title = title;
+                this._storage.saveTabDefs(defs);
+            } else {
+                this._renderUI();
+            }
+        });
     }
 
     _scrollToTab(id) {
         const btn = this._tabBar.get_children().find(child => child._tabId === id);
         if (!btn) return;
         const { x1, x2 } = btn.get_allocation_box();
-        const adjustment = this._tabScroll.hadjustment;
-        if (x1 < adjustment.value) adjustment.value = x1;
-        else if (x2 > adjustment.value + adjustment.page_size)
-            adjustment.value = x2 - adjustment.page_size;
+        const { h } = getScrollAdjustments(this._tabScroll);
+        if (!h) return;
+        if (x1 < h.value) h.value = x1;
+        else if (x2 > h.value + h.page_size) h.value = x2 - h.page_size;
     }
 
-    /** The contents of a tab, or null while its file is being read. */
     _ensureView(tab) {
-        const view = this._views.get(tab.id);
-        if (view) return view;
+        const existing = this._views.get(tab.id);
+        if (existing) return existing;
         const note = this._linkedNotes.get(tab.id);
         if (note && !note.ready && !note.error) {
             this._loadNote(note);
@@ -1600,56 +2298,88 @@ export default class QuickNotesExtension extends Extension {
 
     _createView(tab, note) {
         const view = {
-            type: tab.type, note,
-            actor: new St.BoxLayout({ vertical: true, x_expand: true, y_expand: true }),
-            bar: null, textActor: null, focusTarget: null,
+            type: tab.type,
+            note: note ?? null,
+            actor: verticalBox({ x_expand: true, y_expand: true }),
+            bar: null,
+            textActor: null,
+            focusTarget: null,
         };
         this._views.set(tab.id, view);
         this._contentArea.add_child(view.actor);
 
         if (note) {
-            view.bar = new St.BoxLayout({ vertical: true, x_expand: true });
+            view.bar = verticalBox({ style_class: 'quicknotes-linked-bar', x_expand: true });
             view.actor.add_child(view.bar);
         }
-        if (tab.type === 'tasks') this._buildTasksView(tab, view);
-        else if (!note || note.ready) this._buildTextView(tab, view);
+
+        const ctx = this._viewContext();
+        if (!note || note.ready) {
+            if (tab.type === 'tasks')
+                buildTasksView(tab, view, ctx);
+            else
+                buildEditorView(tab, view, ctx);
+        }
+
         return view;
     }
 
-    /** Show a view in the panel, hiding the others that are there. */
+    _viewContext() {
+        return {
+            getContent: (id, type) => this._getContent(id, type),
+            getInternalContent: (id, type) => this._storage.getInternalContent(id, type),
+            getPanelWidth: () => this._settings.get_int('panel-width'),
+            getFontScale: (tabId) => {
+                const tab = this._storage.getTabDefs().find(t => t.id === tabId);
+                return this._effectiveTabFontScale(tab);
+            },
+            getAccentHex: () => this._accentHex,
+            isDark: () => this._isDark,
+            getThemeWidget: () => this._contentArea,
+            adjustFontScale: (tabId, delta) => this._adjustTabFontScale(tabId, delta),
+            resetFontScale: (tabId) => this._resetTabFontScale(tabId),
+            isMutating: () => this._isMutating,
+            setMutating: (v) => { this._isMutating = v; },
+            queueSave: () => this._queueSave(),
+            pushUndo: (tab) => this._pushUndo(tab),
+            handleClipboard: (ev) => this._handleClipboard(ev),
+            isIMEPopupVisible: () => this._isIMEPopupVisible(),
+            raiseIMEPopup: () => this._raiseIMEPopup(),
+            startDrag: (actor, ev, onMove, onEnd) => this.startDrag(actor, ev, onMove, onEnd),
+            syncSiblings: (view, text) => this._syncSiblings(view, text),
+            isFloating: (view) => Boolean(this._floatBox ||
+                [...this._pins.values()].some(p => p.content.contains(view.actor))),
+            showSectionMenu: (btn, secs, idx, onSel) => this._showSectionMenu(btn, secs, idx, onSel),
+        };
+    }
+
     _showView(tab, view) {
         for (const [id, other] of this._views)
             other.actor.visible = other === view || this._pins.has(id);
         this._view = view;
-        if (view) this._refreshView(tab, view);
+        if (view) {
+            if (tab && !this._pins.has(tab.id))
+                view.applyTheme?.(this._contentArea, null);
+            this._refreshView(tab, view);
+        }
     }
 
     _refreshView(tab, view) {
         view.actor.show();
         this._refreshLinkedBar(view);
-        // Another tab may show the same note
-        if (view.textActor) this._setViewText(view, this._getContent(tab.id, 'text').text);
+        if (view.textActor)
+            view.setText(this._getContent(tab.id, 'text').text, true);
     }
 
     _dropView(id) {
         const view = this._views.get(id);
         if (!view) return;
+        this._pins.get(id)?.detachView();
         this._views.delete(id);
         if (this._view === view) this._view = null;
         view.dropped = true;
+        view.cleanupTimers?.();
         view.actor.destroy();
-    }
-
-    /** Replace the text without treating it as typed by the user. */
-    _setViewText(view, text) {
-        const ct = view.textActor;
-        if (ct.get_text() === text) return;
-        const pos = ct.get_cursor_position();
-        this._isMutating = true;
-        ct.set_text(text);
-        ct.set_cursor_position(pos);
-        this._applyMarkdown(ct);
-        this._isMutating = false;
     }
 
     _scheduleFocus() {
@@ -1660,448 +2390,5 @@ export default class QuickNotesExtension extends Extension {
             this._raiseIMEPopup();
             return GLib.SOURCE_REMOVE;
         });
-    }
-
-    /** Insert a newline at the current cursor position, replacing any selection. */
-    _insertNewline(ct) {
-        if (ct.get_selection())
-            this._pushUndo();
-        ct.delete_selection();
-        const rawPos = ct.get_cursor_position();
-
-        // Continue lists; Enter on an empty item ends the list
-        const chars = [...ct.get_text()];
-        const pos = this._cursorPos(ct);
-        const lineStart = chars.lastIndexOf('\n', pos - 1) + 1;
-        const before = pos ? chars.slice(lineStart, pos).join('') : '';
-        const item = before.match(/^(\s*)(?:([-*+])|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?/);
-        const atLineEnd = pos === chars.length || chars[pos] === '\n';
-        if (item && item[0] === before && atLineEnd) {
-            this._pushUndo();
-            ct.delete_text(lineStart, pos);
-            return Clutter.EVENT_STOP;
-        }
-
-        let text = '\n';
-        if (item) {
-            const [, indent, bullet, number, dot, space, box] = item;
-            text += indent + (bullet ?? `${Number(number) + 1}${dot}`) + space +
-                (box ? '[ ] ' : '');
-        }
-        ct.insert_text(text, rawPos);
-        ct.set_cursor_position(rawPos < 0 ? -1 : rawPos + text.length);
-        return Clutter.EVENT_STOP;
-    }
-
-    // ==========================================
-    //  TEXT VIEW — Clutter.Text (activatable:false → Enter = newline)
-    // ==========================================
-
-    _buildTextView(tab, view) {
-        const content = this._getContent(tab.id, 'text');
-
-        const scroll = new St.ScrollView({
-            x_expand: true, y_expand: true,
-            hscrollbar_policy: St.PolicyType.NEVER,
-        });
-        const box = new St.BoxLayout({
-            vertical: true, x_expand: true,
-        });
-
-        const textActor = new Clutter.Text({
-            text: content.text || '',
-            editable: true,
-            selectable: true,
-            activatable: false,
-            single_line_mode: false,
-            reactive: true,
-            line_wrap: true,
-            line_wrap_mode: Pango.WrapMode.WORD_CHAR,
-            x_expand: true, y_expand: true,
-            // Laying out a long note is slow, and by default it is done five
-            // times per key. The panel sets the width, so do not measure it;
-            // the height is set in _fitHeight()…
-            min_width: 1, natural_width: this._settings.get_int('panel-width'),
-        });
-        // …and with a layout already queued, edits skip two more measurements
-        for (const signal of ['insert-text', 'delete-text'])
-            textActor.connect(signal, () => textActor.queue_relayout());
-
-        // Apply proper theme-derived colors once the actor is mapped,
-        // and also after a short delay as a reliability fallback.
-        textActor.connect('notify::mapped', () => {
-            if (!view.dropped && textActor.mapped)
-                this._applyThemeColors(textActor, this._contentArea);
-        });
-        if (this._themeTimer) GLib.source_remove(this._themeTimer);
-        this._themeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-            this._themeTimer = null;
-            if (!view.dropped && textActor.mapped)
-                this._applyThemeColors(textActor, this._contentArea);
-            return GLib.SOURCE_REMOVE;
-        });
-
-        textActor.connect('text-changed', () => {
-            if (this._isMutating) return;
-            this._captureTyping();
-            content.text = textActor.get_text();
-            this._queueSave();
-            this._isMutating = true;
-            this._applyMarkdown(textActor);
-            this._isMutating = false;
-            // The same note may be visible in another box
-            for (const other of this._views.values())
-                if (other !== view && other.note && other.note === view.note && other.textActor)
-                    this._setViewText(other, content.text);
-        });
-
-        // Handle Ctrl+shortcuts and Enter/Shift+Enter directly on Clutter.Text.
-        // In GNOME 48+, raw Clutter actors may not participate in the
-        // captured-event phase on ancestor St widgets, and in GNOME 51
-        // Clutter.Text inside a PopupMenu may not insert newlines on Return.
-        textActor.connect('key-press-event', (_actor, event) => {
-            const state = event.get_state();
-            if (state & Clutter.ModifierType.CONTROL_MASK)
-                return this._handleClipboard(event);
-
-            const sym = event.get_key_symbol();
-            if ((sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter) &&
-                !(state & (Clutter.ModifierType.MOD1_MASK | Clutter.ModifierType.SUPER_MASK)) &&
-                !this._isIMEPopupVisible()) {
-                return this._insertNewline(textActor);
-            }
-
-            return Clutter.EVENT_PROPAGATE;
-        });
-
-        // Raise IME candidate popup when focus enters the text editor
-        textActor.connect('key-focus-in', () => this._raiseIMEPopup());
-
-        // Bullets are drawn over the text: the note keeps its original '-'
-        const host = new St.Widget({
-            layout_manager: new Clutter.BinLayout(), x_expand: true, y_expand: true,
-            reactive: true,
-        });
-        // Clutter.Text ignores clicks below its last line
-        host.connect('button-press-event', (_a, event) => {
-            const anchor = this._charAt(textActor, ...event.get_coords());
-            textActor.grab_key_focus();
-            textActor.set_selection(anchor, anchor);
-            this.startDrag(host, event, (_dx, _dy, x, y) =>
-                textActor.set_selection(this._charAt(textActor, x, y), anchor), () => {});
-            return Clutter.EVENT_STOP;
-        });
-        // Without expanding, the layout would centre the bullets
-        const bulletLayer = new Clutter.Actor({ x_expand: true, y_expand: true });
-        host.add_child(textActor);
-        host.add_child(bulletLayer);
-
-        Object.assign(view, {
-            textActor, scroll, bulletLayer, focusTarget: textActor,
-            parser: new MarkdownParser(), bullets: [],
-        });
-        textActor._view = view;
-        if (content.text) this._applyMarkdown(textActor);
-
-        let queued = false;
-        const queueBullets = () => {
-            if (queued || view.dropped) return;
-            queued = true;
-            this._later(() => {
-                queued = false;
-                if (view.dropped) return;
-                this._fitHeight(textActor);
-                this._updateBullets(view);
-            });
-        };
-        textActor.connect('notify::allocation', queueBullets);
-        textActor.connect('notify::mapped', queueBullets);
-        scroll.vadjustment.connect('notify::value', queueBullets);
-        scroll.vadjustment.connect('notify::page-size', queueBullets);
-
-        // Keep the cursor in view while writing or moving it
-        let cursorMoved = false; // by the keyboard: notes open at the top
-        for (const signal of ['key-press-event', 'insert-text'])
-            textActor.connect(signal, () => { cursorMoved = true; });
-        const showCursor = () => {
-            if (view.dropped || !cursorMoved) return;
-            const [ok, , y, lineHeight] =
-                textActor.position_to_coords(textActor.get_cursor_position());
-            if (!ok) return;
-            const adjustment = scroll.vadjustment;
-            if (y < adjustment.value)
-                adjustment.value = y;
-            else if (y + lineHeight > adjustment.value + adjustment.page_size)
-                adjustment.value = y + lineHeight - adjustment.page_size;
-        };
-        textActor.connect('cursor-changed', showCursor);
-        scroll.vadjustment.connect('notify::upper', showCursor);
-
-        box.add_child(host);
-        scroll.add_child(box);
-        view.actor.add_child(scroll);
-    }
-
-    // ==========================================
-    //  MARKDOWN RENDERING (Pango attributes)
-    // ==========================================
-
-    _applyMarkdown(textActor) {
-        const view = textActor._view;
-        try {
-            const { spans, bullets } = view.parser.parse(textActor.get_text());
-            view.bullets = bullets;
-
-            const attrs = new Pango.AttrList();
-            const add = (attr, start, end) => {
-                attr.start_index = start;
-                attr.end_index = end;
-                attrs.insert(attr);
-            };
-
-            for (const { type, level, start, end } of spans) {
-                switch (type) {
-                    case 'heading':
-                        add(Pango.attr_weight_new(Pango.Weight.BOLD), start, end);
-                        add(this._headingSize(textActor, level), start, end);
-                        break;
-                    case 'bold':
-                        add(Pango.attr_weight_new(Pango.Weight.BOLD), start, end);
-                        break;
-                    case 'italic':
-                        add(Pango.attr_style_new(Pango.Style.ITALIC), start, end);
-                        break;
-                    case 'code':
-                        add(Pango.attr_family_new('monospace'), start, end);
-                        break;
-                    case 'strike':
-                        add(Pango.attr_strikethrough_new(true), start, end);
-                        break;
-                }
-            }
-            // Hide list markers. Nearly transparent: 0 would mean "not set"
-            for (const { byte } of bullets) {
-                add(Pango.attr_foreground_new(0, 0, 0), byte, byte + 1);
-                add(Pango.attr_foreground_alpha_new(1), byte, byte + 1);
-            }
-
-            textActor.set_attributes(attrs);
-            this._fitHeight(textActor);
-            this._updateBullets(view);
-        } catch (e) {
-            console.warn(`QuickNotes: Markdown error — ${e}`);
-        }
-    }
-
-    /** Set the height from the same layout that is painted afterwards. */
-    _fitHeight(textActor) {
-        if (!textActor.mapped || textActor.get_allocation_box().get_width() <= 1) return;
-        const [ok, , y, lineHeight] = textActor.position_to_coords(-1);
-        if (ok) textActor.height = Math.ceil(y + lineHeight);
-    }
-
-    /** Pango applies scale attributes to the whole note, so use real sizes. */
-    _headingSize(textActor, level) {
-        // Not get_font_description(): GJS frees its result and crashes the shell
-        const font = Pango.FontDescription.from_string(textActor.font_name);
-        const size = Math.round(font.get_size() * [1.5, 1.3, 1.15][level - 1]);
-        return font.get_size_is_absolute()
-            ? Pango.attr_size_new_absolute(size) : Pango.attr_size_new(size);
-    }
-
-    /** Place a • over each hidden list marker in the visible part of the note. */
-    _updateBullets(view) {
-        const { textActor, bulletLayer, scroll, bullets } = view;
-        let visible = [];
-        if (bullets.length && textActor.mapped) {
-            const { value, page_size: height } = scroll.vadjustment;
-            // Despite its name, this returns a byte offset
-            const first = textActor.coords_to_position(0, value);
-            const last = textActor.coords_to_position(textActor.width, value + height);
-            visible = bullets.filter(({ byte }) => byte >= first && byte <= last);
-        }
-
-        while (bulletLayer.get_n_children() < visible.length)
-            bulletLayer.add_child(new Clutter.Text({ text: '•' }));
-
-        bulletLayer.get_children().forEach((dot, i) => {
-            const [ok, x, y] = i < visible.length
-                ? textActor.position_to_coords(visible[i].char) : [false];
-            dot.visible = ok;
-            if (!ok) return;
-            dot.set_color(textActor.get_color());
-            dot.set_position(x, y);
-        });
-    }
-
-    // ==========================================
-    //  THEME COLORS
-    // ==========================================
-
-    _applyThemeColors(textActor, stWidget) {
-        try {
-            const node = stWidget.get_theme_node();
-            const fg = node.get_foreground_color();
-            textActor.set_color(fg);
-            textActor.set_cursor_color(fg);
-
-            const sel = fg.copy();
-            sel.alpha = 76;
-            textActor.set_selection_color(sel);
-            textActor.set_selected_text_color(fg);
-            this._updateBullets(textActor._view);
-        } catch (e) {
-            console.warn(`QuickNotes: Theme colors unavailable — ${e}`);
-        }
-    }
-
-    // ==========================================
-    //  TASKS VIEW
-    // ==========================================
-
-    _buildTasksView(tab, view) {
-        const content = this._getContent(tab.id, 'tasks');
-
-        const scroll = new St.ScrollView({
-            x_expand: true, y_expand: true, style: 'min-height: 180px;',
-        });
-        const list = new St.BoxLayout({
-            vertical: true,
-        });
-
-        // Completed tasks are stored with this mark before their text
-        const DONE = '[x] ';
-        const isDone = (task) => task.startsWith(DONE);
-
-        const renderTasks = (focusIdx = -1) => {
-            list.destroy_all_children();
-            let firstEntry = null;
-
-            content.tasks.forEach((task, i) => {
-                const row = new St.BoxLayout({ style: 'padding: 4px 0;', reactive: true });
-
-                const check = new St.Button({
-                    child: new St.Icon({ icon_size: 16 }),
-                    style: 'padding: 0 8px 0 2px;', y_align: Clutter.ActorAlign.CENTER,
-                });
-                const entry = new St.Entry({
-                    text: isDone(task) ? task.slice(DONE.length) : task,
-                    can_focus: true, x_expand: true,
-                });
-                const showState = () => {
-                    const done = isDone(content.tasks[i]);
-                    check.child.icon_name = done
-                        ? 'checkbox-checked-symbolic' : 'checkbox-symbolic';
-                    entry.opacity = done ? 130 : 255;
-                    entry.set_style(`background: transparent; border: none; padding: 0;
-                        text-decoration: ${done ? 'line-through' : 'none'};`);
-                };
-                showState();
-                check.connect('clicked', () => {
-                    this._pushUndo(tab);
-                    content.tasks[i] = (isDone(content.tasks[i]) ? '' : DONE) + entry.get_text();
-                    this._queueSave();
-                    showState();
-                });
-                row.add_child(check);
-
-                if (!firstEntry) firstEntry = entry;
-
-                // Raise IME candidate popup when focus enters a task entry
-                entry.connect('key-focus-in', () => this._raiseIMEPopup());
-
-                entry.clutter_text.connect('text-changed', () => {
-                    if (this._isMutating) return;
-                    this._captureTyping();
-                    content.tasks[i] = (isDone(content.tasks[i]) ? DONE : '') + entry.get_text();
-                    this._queueSave();
-                });
-
-                entry.clutter_text.connect('activate', () => {
-                    this._pushUndo(tab);
-                    content.tasks.splice(i + 1, 0, '');
-                    this._queueSave();
-                    renderTasks(i + 1);
-                });
-
-                entry.clutter_text.connect('key-press-event', (_a, event) => {
-                    if (event.get_key_symbol() === Clutter.KEY_BackSpace
-                        && entry.get_text() === ''
-                        && content.tasks.length > 1) {
-                        this._pushUndo(tab);
-                        content.tasks.splice(i, 1);
-                        this._queueSave();
-                        renderTasks(Math.max(0, i - 1));
-                        return Clutter.EVENT_STOP;
-                    }
-                    return Clutter.EVENT_PROPAGATE;
-                });
-
-                const trash = new St.Button({
-                    child: new St.Icon({ icon_name: 'user-trash-symbolic', icon_size: 14 }),
-                    opacity: 0,
-                });
-                trash.connect('clicked', () => {
-                    this._pushUndo(tab);
-                    content.tasks.splice(i, 1);
-                    this._queueSave();
-                    renderTasks();
-                });
-
-                row.connect('enter-event', () => { trash.opacity = 255; return Clutter.EVENT_PROPAGATE; });
-                row.connect('leave-event', () => { trash.opacity = 0; return Clutter.EVENT_PROPAGATE; });
-
-                row.add_child(entry);
-                row.add_child(trash);
-                list.add_child(row);
-
-                if (i === focusIdx) {
-                    if (this._taskFocusTimer) GLib.source_remove(this._taskFocusTimer);
-                    this._taskFocusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
-                        this._taskFocusTimer = null;
-                        entry.grab_key_focus();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-            });
-
-            // Set focus target to first entry for auto-focus on popup open
-            view.focusTarget = firstEntry;
-
-            const addBtn = new St.Button({
-                label: '+ Add Task',
-                style: 'color: #888; font-size: 0.9em; padding-top: 8px;',
-            });
-            addBtn.connect('clicked', () => {
-                this._pushUndo(tab);
-                content.tasks.push('');
-                this._queueSave();
-                renderTasks(content.tasks.length - 1);
-            });
-            list.add_child(addBtn);
-        };
-
-        renderTasks();
-        scroll.add_child(list);
-        view.actor.add_child(scroll);
-    }
-
-    // ==========================================
-    //  UTILITIES
-    // ==========================================
-
-    _hexToRgba(hex, alpha) {
-        if (!hex || hex.length < 4) return `rgba(128,128,128,${alpha})`;
-        let r = 0, g = 0, b = 0;
-        if (hex.length === 4) {
-            r = parseInt(hex[1] + hex[1], 16);
-            g = parseInt(hex[2] + hex[2], 16);
-            b = parseInt(hex[3] + hex[3], 16);
-        } else if (hex.length === 7) {
-            r = parseInt(hex.substring(1, 3), 16);
-            g = parseInt(hex.substring(3, 5), 16);
-            b = parseInt(hex.substring(5, 7), 16);
-        }
-        return `rgba(${r},${g},${b},${alpha})`;
     }
 }

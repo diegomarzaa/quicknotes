@@ -1,10 +1,17 @@
 {
   "name": "QuickNotes Markdown",
   "uuid": "quicknotes@diegomarzaa.github.io",
-  "description": "Quick notes and tasks in the top bar, with live Markdown formatting and tabs linked to local files. It can be detached to float above all windows. Fork of QuickNotes by Jose (josechu). This extension uses the system clipboard for copy, cut and paste operations.",
+  "description": "Quick notes and tasks in the top bar with live Markdown, local file sync, floating pinned notes, search, and zoom. Fork of QuickNotes by Jose (josechu). This extension uses the system clipboard for copy, cut and paste operations.",
   "settings-schema": "org.gnome.shell.extensions.quicknotes",
+  "gettext-domain": "quicknotes",
   "shell-version": [
-    "46"
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
   ],
   "url": "https://github.com/diegomarzaa/quicknotes"
 }
