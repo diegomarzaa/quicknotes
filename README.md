@@ -1,4 +1,4 @@
-# QuickNotes Markdown
+# QuickNotes
 
 Quick notes and tasks in the GNOME top bar, with live Markdown formatting, local file sync (e.g. Obsidian vaults), drag-and-drop file linking, 8 customizable pinned note styles, search, zoom, and full GNOME Shell 45–51 compatibility.
 
